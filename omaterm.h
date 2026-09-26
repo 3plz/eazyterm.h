@@ -457,6 +457,13 @@ typedef struct omaterm {
     omaterm_cell_t *active_cells;
     bool is_alt;
 
+    /* Scrollback buffer (Primary screen only) */
+    omaterm_cell_t *scrollback_cells;
+    int max_scrollback;
+    int scrollback_count;
+    int scrollback_head;
+    int viewport_offset;
+
     /* Cursor */
     int cursor_x;
     int cursor_y;
@@ -533,39 +540,67 @@ typedef struct omaterm {
  * Public API
  * -------------------------------------------------------------------------- */
 
+/* Default scrollback capacity in lines */
+#ifndef OMATERM_DEFAULT_SCROLLBACK
+#define OMATERM_DEFAULT_SCROLLBACK 1000
+#endif
+
 /*
  * Returns the exact memory size in bytes required for omaterm buffers
- * for the specified dimensions (cols x rows).
+ * for the specified dimensions (cols x rows) with default scrollback.
  */
 size_t omaterm_buffer_size(int cols, int rows);
 
 /*
- * Initializes an omaterm instance using a caller-provided memory block.
+ * Returns the exact memory size in bytes required for omaterm buffers
+ * for the specified dimensions (cols x rows) and explicit max_scrollback lines.
+ */
+size_t omaterm_buffer_size_ex(int cols, int rows, int max_scrollback);
+
+/*
+ * Initializes an omaterm instance using a caller-provided memory block
+ * with default scrollback capacity (OMATERM_DEFAULT_SCROLLBACK).
  * 'memory' must point to at least omaterm_buffer_size(cols, rows) bytes.
  * Returns true on success, false on invalid parameters or insufficient buffer.
  */
 bool omaterm_init(omaterm_t *term, int cols, int rows, void *memory, size_t mem_size);
 
 /*
- * Creates an omaterm instance dynamically using OMATERM_MALLOC.
+ * Initializes an omaterm instance using a caller-provided memory block
+ * with explicit max_scrollback capacity in lines.
+ * 'memory' must point to at least omaterm_buffer_size_ex(cols, rows, max_scrollback) bytes.
+ * Returns true on success, false on invalid parameters or insufficient buffer.
+ */
+bool omaterm_init_ex(omaterm_t *term, int cols, int rows, int max_scrollback, void *memory, size_t mem_size);
+
+/*
+ * Creates an omaterm instance dynamically using OMATERM_MALLOC
+ * with default scrollback capacity (OMATERM_DEFAULT_SCROLLBACK).
  * Returns NULL on allocation failure.
  */
 omaterm_t *omaterm_create(int cols, int rows);
 
 /*
- * Frees an omaterm instance created with omaterm_create().
+ * Creates an omaterm instance dynamically using OMATERM_MALLOC
+ * with explicit max_scrollback capacity in lines.
+ * Returns NULL on allocation failure.
+ */
+omaterm_t *omaterm_create_ex(int cols, int rows, int max_scrollback);
+
+/*
+ * Frees an omaterm instance created with omaterm_create() or omaterm_create_ex().
  */
 void omaterm_destroy(omaterm_t *term);
 
 /*
  * Resizes the terminal grid to new dimensions (cols x rows).
- * Supported for instances created with omaterm_create().
+ * Supported for instances created with omaterm_create() or omaterm_create_ex().
  * Returns true on success.
  */
 bool omaterm_resize(omaterm_t *term, int new_cols, int new_rows);
 
 /*
- * Resets the terminal state (cursor, colors, screen contents, margins).
+ * Resets the terminal state (cursor, colors, screen contents, margins, scrollback).
  */
 void omaterm_reset(omaterm_t *term);
 
@@ -586,15 +621,61 @@ int omaterm_cols(const omaterm_t *term);
 int omaterm_rows(const omaterm_t *term);
 
 /*
- * Returns a pointer to the cell at (col, row).
+ * Returns a pointer to the cell at (col, row) in the current viewport
+ * (taking viewport_offset scrollback into account).
  * Returns NULL if coordinates are out of bounds.
  */
 const omaterm_cell_t *omaterm_cell(const omaterm_t *term, int col, int row);
 
 /*
- * Queries cursor coordinates (0-indexed) and visibility.
+ * Returns a pointer to the cell at (col, row) on the active live screen,
+ * ignoring viewport scrollback offset.
+ * Returns NULL if coordinates are out of bounds.
+ */
+const omaterm_cell_t *omaterm_screen_cell(const omaterm_t *term, int col, int row);
+
+/*
+ * Returns a pointer to a cell in the scrollback history buffer.
+ * scrollback_row ranges from 0 (oldest line) to omaterm_scrollback_count(term) - 1 (newest line).
+ * Returns NULL if coordinates or row are out of bounds.
+ */
+const omaterm_cell_t *omaterm_scrollback_cell(const omaterm_t *term, int col, int scrollback_row);
+
+/*
+ * Queries cursor coordinates (0-indexed) and visibility in the current viewport.
+ * If the live cursor is scrolled below the bottom of the viewport, out_visible will be false.
  */
 void omaterm_cursor(const omaterm_t *term, int *out_col, int *out_row, bool *out_visible);
+
+/*
+ * Queries cursor coordinates (0-indexed) and visibility on the live screen directly.
+ */
+void omaterm_screen_cursor(const omaterm_t *term, int *out_col, int *out_row, bool *out_visible);
+
+/*
+ * Scrollback queries & navigation:
+ */
+
+/* Returns the number of lines currently stored in scrollback history */
+int omaterm_scrollback_count(const omaterm_t *term);
+
+/* Returns the maximum capacity of scrollback history lines */
+int omaterm_scrollback_max(const omaterm_t *term);
+
+/* Clears all scrollback history and resets viewport offset to 0 */
+void omaterm_scrollback_clear(omaterm_t *term);
+
+/* Current viewport offset: 0 = live screen, >0 = scrolled up into history */
+int omaterm_viewport_offset(const omaterm_t *term);
+
+/* Sets the viewport scroll offset (clamped to [0, omaterm_scrollback_count(term)]) */
+void omaterm_set_viewport_offset(omaterm_t *term, int offset);
+
+/*
+ * Adjusts the viewport offset by delta lines.
+ * Positive delta scrolls up into history; negative delta scrolls down towards the live screen.
+ */
+void omaterm_scroll_viewport(omaterm_t *term, int delta);
 
 /*
  * Damage tracking:
@@ -699,7 +780,27 @@ static void omaterm_clear_line_range(omaterm_t *term, int row, int start_col, in
     term->dirty[row] = 1;
 }
 
-static void omaterm_scroll_up(omaterm_t *term, int count) {
+static void omaterm_push_scrollback(omaterm_t *term, const omaterm_cell_t *line) {
+    if (!term || term->max_scrollback <= 0 || !term->scrollback_cells || !line) {
+        return;
+    }
+
+    size_t line_sz = (size_t)term->cols * sizeof(omaterm_cell_t);
+    omaterm_cell_t *dst = &term->scrollback_cells[(size_t)term->scrollback_head * (size_t)term->cols];
+    OMATERM_MEMCPY(dst, line, line_sz);
+
+    term->scrollback_head = (term->scrollback_head + 1) % term->max_scrollback;
+    if (term->scrollback_count < term->max_scrollback) {
+        term->scrollback_count++;
+    }
+
+    /* If user is scrolled back into history, keep the view pinned to the same content */
+    if (term->viewport_offset > 0 && term->viewport_offset < term->max_scrollback) {
+        term->viewport_offset++;
+    }
+}
+
+static void omaterm_scroll_up(omaterm_t *term, int count, bool to_scrollback) {
     if (count <= 0) return;
     int top = term->top_margin;
     int bot = term->bottom_margin;
@@ -707,6 +808,15 @@ static void omaterm_scroll_up(omaterm_t *term, int count) {
 
     int total_lines = bot - top + 1;
     if (count > total_lines) count = total_lines;
+
+    /* Push lines scrolling off the top into scrollback */
+    if (to_scrollback && !term->is_alt && top == 0 && bot == term->rows - 1 &&
+        term->max_scrollback > 0 && term->scrollback_cells) {
+        for (int i = 0; i < count; ++i) {
+            omaterm_push_scrollback(term, &term->active_cells[(size_t)i * (size_t)term->cols]);
+        }
+    }
+
     int lines_to_move = total_lines - count;
 
     omaterm_cell_t *grid = term->active_cells;
@@ -805,6 +915,7 @@ static void omaterm_switch_screen(omaterm_t *term, bool alt) {
 
         term->is_alt = true;
         term->active_cells = term->alt_cells;
+        term->viewport_offset = 0;
 
         /* Clear alternate buffer on switch */
         omaterm_cell_t blank = omaterm_make_blank_cell(term);
@@ -818,6 +929,7 @@ static void omaterm_switch_screen(omaterm_t *term, bool alt) {
     } else {
         term->is_alt = false;
         term->active_cells = term->primary_cells;
+        term->viewport_offset = 0;
 
         /* Restore cursor on primary screen */
         omaterm_restore_cursor(term);
@@ -942,7 +1054,7 @@ static void omaterm_print_char(omaterm_t *term, uint32_t codepoint) {
 
         term->cursor_x = 0;
         if (term->cursor_y == term->bottom_margin) {
-            omaterm_scroll_up(term, 1);
+            omaterm_scroll_up(term, 1, true);
         } else if (term->cursor_y < term->rows - 1) {
             term->cursor_y++;
         }
@@ -952,7 +1064,7 @@ static void omaterm_print_char(omaterm_t *term, uint32_t codepoint) {
     if (term->wrap_pending && term->autowrap) {
         term->cursor_x = 0;
         if (term->cursor_y == term->bottom_margin) {
-            omaterm_scroll_up(term, 1);
+            omaterm_scroll_up(term, 1, true);
         } else if (term->cursor_y < term->rows - 1) {
             term->cursor_y++;
         }
@@ -1031,7 +1143,7 @@ static void omaterm_execute_c0(omaterm_t *term, uint8_t byte) {
         case 0x0B: /* VT (Vertical Tab) */
         case 0x0C: /* FF (Form Feed) */
             if (term->cursor_y == term->bottom_margin) {
-                omaterm_scroll_up(term, 1);
+                omaterm_scroll_up(term, 1, true);
             } else if (term->cursor_y < term->rows - 1) {
                 term->cursor_y++;
             }
@@ -1286,11 +1398,17 @@ static void omaterm_dispatch_csi(omaterm_t *term, char final_char) {
                     omaterm_clear_line_range(term, y, 0, term->cols - 1);
                 }
                 omaterm_clear_line_range(term, term->cursor_y, 0, term->cursor_x);
-            } else if (mode == 2 || mode == 3) {
+            } else if (mode == 2) {
                 /* Entire screen */
                 for (int y = 0; y < term->rows; ++y) {
                     omaterm_clear_line_range(term, y, 0, term->cols - 1);
                 }
+            } else if (mode == 3) {
+                /* Entire screen + scrollback buffer (xterm extension) */
+                for (int y = 0; y < term->rows; ++y) {
+                    omaterm_clear_line_range(term, y, 0, term->cols - 1);
+                }
+                omaterm_scrollback_clear(term);
             }
             break;
         }
@@ -1320,7 +1438,7 @@ static void omaterm_dispatch_csi(omaterm_t *term, char final_char) {
                 int old_top = term->top_margin;
                 term->top_margin = term->cursor_y;
                 int n = omaterm_get_param(term, 0, 1);
-                omaterm_scroll_up(term, n);
+                omaterm_scroll_up(term, n, false);
                 term->top_margin = old_top;
             }
             break;
@@ -1354,7 +1472,7 @@ static void omaterm_dispatch_csi(omaterm_t *term, char final_char) {
         }
         case 'S': { /* SU: Scroll Up */
             int n = omaterm_get_param(term, 0, 1);
-            omaterm_scroll_up(term, n);
+            omaterm_scroll_up(term, n, true);
             break;
         }
         case 'T': { /* SD: Scroll Down */
@@ -1565,7 +1683,7 @@ static void omaterm_feed_byte(omaterm_t *term, uint8_t b) {
             } else if (b == 'E') { /* NEL: Next Line */
                 term->cursor_x = 0;
                 if (term->cursor_y == term->bottom_margin) {
-                    omaterm_scroll_up(term, 1);
+                    omaterm_scroll_up(term, 1, true);
                 } else if (term->cursor_y < term->rows - 1) {
                     term->cursor_y++;
                 }
@@ -1686,15 +1804,21 @@ static void omaterm_feed_byte(omaterm_t *term, uint8_t b) {
  * Public API Implementation
  * -------------------------------------------------------------------------- */
 
-size_t omaterm_buffer_size(int cols, int rows) {
+size_t omaterm_buffer_size_ex(int cols, int rows, int max_scrollback) {
     if (cols <= 0 || rows <= 0) return 0;
+    if (max_scrollback < 0) max_scrollback = 0;
 
-    size_t cells_sz = (size_t)cols * (size_t)rows * sizeof(omaterm_cell_t);
-    size_t dirty_sz = (size_t)rows * sizeof(uint8_t);
-    size_t tabs_sz  = (size_t)cols * sizeof(uint8_t);
+    size_t cells_sz  = (size_t)cols * (size_t)rows * sizeof(omaterm_cell_t);
+    size_t scroll_sz = (size_t)cols * (size_t)max_scrollback * sizeof(omaterm_cell_t);
+    size_t dirty_sz  = (size_t)rows * sizeof(uint8_t);
+    size_t tabs_sz   = (size_t)cols * sizeof(uint8_t);
 
     /* 64 bytes padding for alignment */
-    return (cells_sz * 2) + dirty_sz + tabs_sz + 64;
+    return (cells_sz * 2) + scroll_sz + dirty_sz + tabs_sz + 64;
+}
+
+size_t omaterm_buffer_size(int cols, int rows) {
+    return omaterm_buffer_size_ex(cols, rows, OMATERM_DEFAULT_SCROLLBACK);
 }
 
 void omaterm_reset(omaterm_t *term) {
@@ -1747,17 +1871,28 @@ void omaterm_reset(omaterm_t *term) {
     term->intermediate = 0;
     term->osc_len = 0;
 
+    term->scrollback_count = 0;
+    term->scrollback_head = 0;
+    term->viewport_offset = 0;
+
     /* Fill default tab stops (every 8 columns) */
     for (int c = 0; c < term->cols; ++c) {
         term->tab_stops[c] = (c % 8 == 0) ? 1 : 0;
     }
 
-    /* Initialize blank cells in both buffers */
+    /* Initialize blank cells in all buffers */
     omaterm_cell_t blank = omaterm_make_blank_cell(term);
     size_t total_cells = (size_t)term->cols * (size_t)term->rows;
     for (size_t i = 0; i < total_cells; ++i) {
         term->primary_cells[i] = blank;
         term->alt_cells[i] = blank;
+    }
+
+    if (term->max_scrollback > 0 && term->scrollback_cells) {
+        size_t total_scroll_cells = (size_t)term->cols * (size_t)term->max_scrollback;
+        for (size_t i = 0; i < total_scroll_cells; ++i) {
+            term->scrollback_cells[i] = blank;
+        }
     }
 
     /* Mark all rows dirty initially */
@@ -1766,21 +1901,27 @@ void omaterm_reset(omaterm_t *term) {
     }
 }
 
-bool omaterm_init(omaterm_t *term, int cols, int rows, void *memory, size_t mem_size) {
+bool omaterm_init_ex(omaterm_t *term, int cols, int rows, int max_scrollback, void *memory, size_t mem_size) {
     if (!term || cols <= 0 || rows <= 0 || !memory) return false;
+    if (max_scrollback < 0) max_scrollback = 0;
 
-    size_t req_sz = omaterm_buffer_size(cols, rows);
+    size_t req_sz = omaterm_buffer_size_ex(cols, rows, max_scrollback);
     if (mem_size < req_sz) return false;
 
     term->cols = cols;
     term->rows = rows;
+    term->max_scrollback = max_scrollback;
+    term->scrollback_count = 0;
+    term->scrollback_head = 0;
+    term->viewport_offset = 0;
     term->allocated_internally = false;
     term->write_cb = NULL;
     term->write_user_data = NULL;
 
-    size_t cells_sz = (size_t)cols * (size_t)rows * sizeof(omaterm_cell_t);
-    size_t dirty_sz = (size_t)rows * sizeof(uint8_t);
-    size_t tabs_sz  = (size_t)cols * sizeof(uint8_t);
+    size_t cells_sz  = (size_t)cols * (size_t)rows * sizeof(omaterm_cell_t);
+    size_t scroll_sz = (size_t)cols * (size_t)max_scrollback * sizeof(omaterm_cell_t);
+    size_t dirty_sz  = (size_t)rows * sizeof(uint8_t);
+    size_t tabs_sz   = (size_t)cols * sizeof(uint8_t);
 
     uint8_t *ptr = (uint8_t *)memory;
 
@@ -1789,6 +1930,13 @@ bool omaterm_init(omaterm_t *term, int cols, int rows, void *memory, size_t mem_
 
     term->alt_cells = (omaterm_cell_t *)ptr;
     ptr += cells_sz;
+
+    if (max_scrollback > 0) {
+        term->scrollback_cells = (omaterm_cell_t *)ptr;
+        ptr += scroll_sz;
+    } else {
+        term->scrollback_cells = NULL;
+    }
 
     term->dirty = ptr;
     ptr += dirty_sz;
@@ -1800,20 +1948,25 @@ bool omaterm_init(omaterm_t *term, int cols, int rows, void *memory, size_t mem_
     return true;
 }
 
-omaterm_t *omaterm_create(int cols, int rows) {
+bool omaterm_init(omaterm_t *term, int cols, int rows, void *memory, size_t mem_size) {
+    return omaterm_init_ex(term, cols, rows, OMATERM_DEFAULT_SCROLLBACK, memory, mem_size);
+}
+
+omaterm_t *omaterm_create_ex(int cols, int rows, int max_scrollback) {
     if (cols <= 0 || rows <= 0) return NULL;
+    if (max_scrollback < 0) max_scrollback = 0;
 
     omaterm_t *term = (omaterm_t *)OMATERM_MALLOC(sizeof(omaterm_t));
     if (!term) return NULL;
 
-    size_t buf_sz = omaterm_buffer_size(cols, rows);
+    size_t buf_sz = omaterm_buffer_size_ex(cols, rows, max_scrollback);
     void *buf = OMATERM_MALLOC(buf_sz);
     if (!buf) {
         OMATERM_FREE(term);
         return NULL;
     }
 
-    if (!omaterm_init(term, cols, rows, buf, buf_sz)) {
+    if (!omaterm_init_ex(term, cols, rows, max_scrollback, buf, buf_sz)) {
         OMATERM_FREE(buf);
         OMATERM_FREE(term);
         return NULL;
@@ -1823,6 +1976,10 @@ omaterm_t *omaterm_create(int cols, int rows) {
     term->buffer_size = buf_sz;
     term->allocated_internally = true;
     return term;
+}
+
+omaterm_t *omaterm_create(int cols, int rows) {
+    return omaterm_create_ex(cols, rows, OMATERM_DEFAULT_SCROLLBACK);
 }
 
 void omaterm_destroy(omaterm_t *term) {
@@ -1840,17 +1997,21 @@ bool omaterm_resize(omaterm_t *term, int new_cols, int new_rows) {
     if (term->cols == new_cols && term->rows == new_rows) return true;
     if (!term->allocated_internally) return false;
 
-    size_t new_buf_sz = omaterm_buffer_size(new_cols, new_rows);
+    int max_scrollback = term->max_scrollback;
+    size_t new_buf_sz = omaterm_buffer_size_ex(new_cols, new_rows, max_scrollback);
     uint8_t *new_buf = (uint8_t *)OMATERM_MALLOC(new_buf_sz);
     if (!new_buf) return false;
 
-    size_t new_cells_sz = (size_t)new_cols * (size_t)new_rows * sizeof(omaterm_cell_t);
-    size_t new_dirty_sz = (size_t)new_rows * sizeof(uint8_t);
-    size_t new_tabs_sz  = (size_t)new_cols * sizeof(uint8_t);
+    size_t new_cells_sz  = (size_t)new_cols * (size_t)new_rows * sizeof(omaterm_cell_t);
+    size_t new_scroll_sz = (size_t)new_cols * (size_t)max_scrollback * sizeof(omaterm_cell_t);
+    size_t new_dirty_sz  = (size_t)new_rows * sizeof(uint8_t);
+    size_t new_tabs_sz   = (size_t)new_cols * sizeof(uint8_t);
 
     uint8_t *ptr = new_buf;
     omaterm_cell_t *new_primary = (omaterm_cell_t *)ptr; ptr += new_cells_sz;
     omaterm_cell_t *new_alt     = (omaterm_cell_t *)ptr; ptr += new_cells_sz;
+    omaterm_cell_t *new_scroll  = (max_scrollback > 0) ? (omaterm_cell_t *)ptr : NULL;
+    if (max_scrollback > 0) ptr += new_scroll_sz;
     uint8_t *new_dirty          = ptr;                   ptr += new_dirty_sz;
     uint8_t *new_tabs           = ptr;                   ptr += new_tabs_sz;
 
@@ -1862,12 +2023,33 @@ bool omaterm_resize(omaterm_t *term, int new_cols, int new_rows) {
         new_alt[i] = blank;
     }
 
-    /* Copy overlapping region */
+    /* Copy overlapping region of screen cells */
     int min_cols = (term->cols < new_cols) ? term->cols : new_cols;
     int min_rows = (term->rows < new_rows) ? term->rows : new_rows;
     for (int y = 0; y < min_rows; ++y) {
         OMATERM_MEMCPY(&new_primary[y * new_cols], &term->primary_cells[y * term->cols], (size_t)min_cols * sizeof(omaterm_cell_t));
         OMATERM_MEMCPY(&new_alt[y * new_cols],     &term->alt_cells[y * term->cols],     (size_t)min_cols * sizeof(omaterm_cell_t));
+    }
+
+    /* Copy existing scrollback lines (linearized in chronological order) */
+    int new_scrollback_count = 0;
+    int new_scrollback_head = 0;
+    if (max_scrollback > 0 && new_scroll && term->scrollback_count > 0 && term->scrollback_cells) {
+        size_t total_scroll_cells = (size_t)new_cols * (size_t)max_scrollback;
+        for (size_t i = 0; i < total_scroll_cells; ++i) {
+            new_scroll[i] = blank;
+        }
+
+        int count = term->scrollback_count;
+        if (count > max_scrollback) count = max_scrollback;
+        for (int i = 0; i < count; ++i) {
+            int old_slot = (term->scrollback_head - term->scrollback_count + term->max_scrollback + i) % term->max_scrollback;
+            const omaterm_cell_t *old_line = &term->scrollback_cells[(size_t)old_slot * (size_t)term->cols];
+            omaterm_cell_t *dst_line = &new_scroll[(size_t)i * (size_t)new_cols];
+            OMATERM_MEMCPY(dst_line, old_line, (size_t)min_cols * sizeof(omaterm_cell_t));
+        }
+        new_scrollback_count = count;
+        new_scrollback_head = count % max_scrollback;
     }
 
     /* Fill tab stops */
@@ -1891,6 +2073,12 @@ bool omaterm_resize(omaterm_t *term, int new_cols, int new_rows) {
     term->primary_cells = new_primary;
     term->alt_cells = new_alt;
     term->active_cells = term->is_alt ? new_alt : new_primary;
+    term->scrollback_cells = new_scroll;
+    term->scrollback_count = new_scrollback_count;
+    term->scrollback_head = new_scrollback_head;
+    if (term->viewport_offset > new_scrollback_count) {
+        term->viewport_offset = new_scrollback_count;
+    }
     term->dirty = new_dirty;
     term->tab_stops = new_tabs;
 
@@ -1929,18 +2117,119 @@ const omaterm_cell_t *omaterm_cell(const omaterm_t *term, int col, int row) {
     if (!term || col < 0 || col >= term->cols || row < 0 || row >= term->rows) {
         return NULL;
     }
-    return &term->active_cells[row * term->cols + col];
+
+    if (term->viewport_offset > 0 && !term->is_alt && term->scrollback_count > 0) {
+        int logical = (term->scrollback_count - term->viewport_offset) + row;
+        if (logical < term->scrollback_count) {
+            int slot = (term->scrollback_head - term->scrollback_count + term->max_scrollback + logical) % term->max_scrollback;
+            return &term->scrollback_cells[(size_t)slot * (size_t)term->cols + (size_t)col];
+        } else {
+            int live_row = logical - term->scrollback_count;
+            return &term->active_cells[(size_t)live_row * (size_t)term->cols + (size_t)col];
+        }
+    }
+
+    return &term->active_cells[(size_t)row * (size_t)term->cols + (size_t)col];
+}
+
+const omaterm_cell_t *omaterm_screen_cell(const omaterm_t *term, int col, int row) {
+    if (!term || col < 0 || col >= term->cols || row < 0 || row >= term->rows) {
+        return NULL;
+    }
+    return &term->active_cells[(size_t)row * (size_t)term->cols + (size_t)col];
+}
+
+const omaterm_cell_t *omaterm_scrollback_cell(const omaterm_t *term, int col, int scrollback_row) {
+    if (!term || col < 0 || col >= term->cols ||
+        scrollback_row < 0 || scrollback_row >= term->scrollback_count ||
+        !term->scrollback_cells || term->max_scrollback <= 0) {
+        return NULL;
+    }
+    int slot = (term->scrollback_head - term->scrollback_count + term->max_scrollback + scrollback_row) % term->max_scrollback;
+    return &term->scrollback_cells[(size_t)slot * (size_t)term->cols + (size_t)col];
 }
 
 void omaterm_cursor(const omaterm_t *term, int *out_col, int *out_row, bool *out_visible) {
+    if (!term) return;
+    if (out_col) *out_col = term->cursor_x;
+
+    if (term->viewport_offset > 0 && !term->is_alt) {
+        int vrow = term->cursor_y + term->viewport_offset;
+        if (out_row) *out_row = vrow;
+        if (out_visible) {
+            *out_visible = term->cursor_visible && (vrow >= 0 && vrow < term->rows);
+        }
+    } else {
+        if (out_row) *out_row = term->cursor_y;
+        if (out_visible) *out_visible = term->cursor_visible;
+    }
+}
+
+void omaterm_screen_cursor(const omaterm_t *term, int *out_col, int *out_row, bool *out_visible) {
     if (!term) return;
     if (out_col) *out_col = term->cursor_x;
     if (out_row) *out_row = term->cursor_y;
     if (out_visible) *out_visible = term->cursor_visible;
 }
 
+int omaterm_scrollback_count(const omaterm_t *term) {
+    return term ? term->scrollback_count : 0;
+}
+
+int omaterm_scrollback_max(const omaterm_t *term) {
+    return term ? term->max_scrollback : 0;
+}
+
+void omaterm_scrollback_clear(omaterm_t *term) {
+    if (!term) return;
+    term->scrollback_count = 0;
+    term->scrollback_head = 0;
+    if (term->viewport_offset > 0) {
+        term->viewport_offset = 0;
+        for (int r = 0; r < term->rows; ++r) {
+            term->dirty[r] = 1;
+        }
+    }
+}
+
+int omaterm_viewport_offset(const omaterm_t *term) {
+    return (term && !term->is_alt) ? term->viewport_offset : 0;
+}
+
+void omaterm_set_viewport_offset(omaterm_t *term, int offset) {
+    if (!term) return;
+    if (term->is_alt || term->scrollback_count <= 0) {
+        offset = 0;
+    } else {
+        if (offset < 0) offset = 0;
+        if (offset > term->scrollback_count) offset = term->scrollback_count;
+    }
+
+    if (term->viewport_offset != offset) {
+        term->viewport_offset = offset;
+        for (int r = 0; r < term->rows; ++r) {
+            term->dirty[r] = 1;
+        }
+    }
+}
+
+void omaterm_scroll_viewport(omaterm_t *term, int delta) {
+    if (!term) return;
+    omaterm_set_viewport_offset(term, term->viewport_offset + delta);
+}
+
 bool omaterm_row_is_dirty(const omaterm_t *term, int row) {
     if (!term || row < 0 || row >= term->rows) return false;
+    if (term->viewport_offset > 0 && !term->is_alt) {
+        int logical = (term->scrollback_count - term->viewport_offset) + row;
+        if (logical >= term->scrollback_count) {
+            int live_row = logical - term->scrollback_count;
+            if (live_row >= 0 && live_row < term->rows) {
+                return term->dirty[live_row] != 0;
+            }
+        }
+        return term->dirty[row] != 0;
+    }
     return term->dirty[row] != 0;
 }
 

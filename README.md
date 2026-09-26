@@ -17,10 +17,18 @@ The library is a pure state engine and is completely decoupled from:
   - Proper 2-cell wide character handling (CJK ideographs, Emojis, fullwidth forms) with `OMATERM_ATTR_WIDE` and `OMATERM_ATTR_WIDE_TAIL`.
   - Boundary autowrap when a 2-cell character reaches the last column.
   - Zero-width combining mark handling.
+- **Scrollback History & Viewport Scrolling:**
+  - Integrated ring buffer (default 1000 lines, configurable via `omaterm_create_ex` / `omaterm_init_ex` or `#define OMATERM_DEFAULT_SCROLLBACK`).
+  - Screen isolation: Alternate screen buffers (`vim`, `htop`, `less`) never push to or pollute scrollback history.
+  - Viewport navigation: `omaterm_scroll_viewport(term, delta)` and `omaterm_set_viewport_offset(term, offset)`.
+  - Seamless rendering: `omaterm_cell(term, x, y)` automatically renders viewport lines without custom slicing in render loops. Direct inspection via `omaterm_screen_cell()` and `omaterm_scrollback_cell()`.
+  - Cursor tracking: cursor shifts down or becomes invisible when scrolled off-screen; live cursor accessible via `omaterm_screen_cursor()`.
+  - Resizing preservation: history lines are linearized, re-dimensioned, and preserved on `omaterm_resize()`.
+  - Reset & Clear: `CSI 3 J` (`\e[3J`) and `omaterm_scrollback_clear()` purge history.
 - **Dual Memory Model (STB-style):**
-  - Dynamic: `omaterm_create(cols, rows)` / `omaterm_destroy(term)` (contiguous memory allocation, zero fragmentation).
-  - Static / Arena: `omaterm_buffer_size(cols, rows)` and `omaterm_init(term, cols, rows, mem, size)` (zero runtime allocations).
-- **Dynamic Resizing:** `omaterm_resize(term, new_cols, new_rows)` smoothly resizes screen grids, clamps cursors, and preserves active text.
+  - Dynamic: `omaterm_create(cols, rows)` / `omaterm_create_ex(cols, rows, max_scrollback)` / `omaterm_destroy(term)` (contiguous memory allocation, zero fragmentation).
+  - Static / Arena: `omaterm_buffer_size(cols, rows)` / `omaterm_buffer_size_ex(cols, rows, max_scrollback)` and `omaterm_init(term, cols, rows, mem, size)` / `omaterm_init_ex(term, cols, rows, max_scrollback, mem, size)` (zero runtime allocations).
+- **Dynamic Resizing:** `omaterm_resize(term, new_cols, new_rows)` smoothly resizes screen grids, preserves scrollback history, clamps cursors, and preserves active text.
 - **Dual Screen Buffers:** Primary and Alternate Screen Buffer (`\e[?1049h` / `\e[?1049l`) with proper cursor save/restore for full `vim`, `htop`, `less`, and `nano` compatibility.
 - **Comprehensive Color Model:**
   - Default terminal colors (renderer chooses host theme foreground/background).
@@ -33,7 +41,7 @@ The library is a pure state engine and is completely decoupled from:
 - **Bracketed Paste Mode:** Full support for mode `?2004h` / `?2004l`.
 - **DEC Modes & Controls:**
   - Cursor navigation: `CUP`, `CUU`, `CUD`, `CUF`, `CUB`, `CNL`, `CPL`, `CHA`, `VPA`.
-  - Screen & Line Erasing: `ED` (display), `EL` (line), `ECH` (characters).
+  - Screen & Line Erasing: `ED` (display + `\e[3J` scrollback clear), `EL` (line), `ECH` (characters).
   - Scrolling: Scroll up / down (`SU` / `SD`), top/bottom scroll margins (`DECSTBM`).
   - Cursor Save / Restore (`DECSC` / `DECRC`, `\e7` / `\e8`, `CSI s` / `CSI u`, `CSI ? 1048 h/l`).
   - Autowrap delay mode (`DECAWM`) and cursor visibility toggle (`\e[?25h` / `\e[?25l`).
