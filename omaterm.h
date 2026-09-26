@@ -391,8 +391,28 @@ typedef enum {
     OMATERM_ATTR_BLINK      = 1 << 4,
     OMATERM_ATTR_REVERSE    = 1 << 5,
     OMATERM_ATTR_HIDDEN     = 1 << 6,
-    OMATERM_ATTR_STRIKE     = 1 << 7
+    OMATERM_ATTR_STRIKE     = 1 << 7,
+    OMATERM_ATTR_WIDE       = 1 << 8, /* Leading cell of 2-cell wide character */
+    OMATERM_ATTR_WIDE_TAIL  = 1 << 9  /* Trailing cell of 2-cell wide character */
 } omaterm_attr_t;
+
+/* Cursor shapes (DECSCUSR \e[...q) */
+typedef enum {
+    OMATERM_CURSOR_BLOCK_BLINK      = 1,
+    OMATERM_CURSOR_BLOCK_STEADY     = 2,
+    OMATERM_CURSOR_UNDERLINE_BLINK  = 3,
+    OMATERM_CURSOR_UNDERLINE_STEADY = 4,
+    OMATERM_CURSOR_BAR_BLINK        = 5,
+    OMATERM_CURSOR_BAR_STEADY       = 6
+} omaterm_cursor_shape_t;
+
+/* Mouse tracking modes */
+typedef enum {
+    OMATERM_MOUSE_NONE   = 0,
+    OMATERM_MOUSE_NORMAL = 1, /* Mode 1000: button press and release */
+    OMATERM_MOUSE_DRAG   = 2, /* Mode 1002: button-event motion tracking */
+    OMATERM_MOUSE_ANY    = 3  /* Mode 1003: all motion tracking */
+} omaterm_mouse_mode_t;
 
 /*
  * Color packing format (uint32_t):
@@ -497,6 +517,12 @@ typedef struct omaterm {
     char osc_buf[256];
     size_t osc_len;
 
+    /* Cursor shape & modes */
+    omaterm_cursor_shape_t cursor_shape;
+    bool bracketed_paste;
+    omaterm_mouse_mode_t mouse_mode;
+    bool mouse_sgr;
+
     /* Allocation info */
     void *buffer;
     size_t buffer_size;
@@ -581,6 +607,32 @@ void omaterm_clear_dirty(omaterm_t *term);
  * Returns the current window title (set via OSC 0 or 2), or an empty string.
  */
 const char *omaterm_title(const omaterm_t *term);
+
+/*
+ * Returns the display column width of a Unicode codepoint (0, 1, or 2).
+ */
+int omaterm_wcwidth(uint32_t codepoint);
+
+/*
+ * Returns the active cursor shape (DECSCUSR \e[...q).
+ */
+omaterm_cursor_shape_t omaterm_cursor_shape(const omaterm_t *term);
+
+/*
+ * Returns true if bracketed paste mode is active (?2004h).
+ */
+bool omaterm_bracketed_paste(const omaterm_t *term);
+
+/*
+ * Mouse tracking queries (?1000h, ?1002h, ?1003h, ?1006h).
+ */
+omaterm_mouse_mode_t omaterm_mouse_mode(const omaterm_t *term);
+bool omaterm_mouse_sgr(const omaterm_t *term);
+
+/*
+ * Formats a mouse event into out_buf (returns number of bytes written).
+ */
+int omaterm_format_mouse(const omaterm_t *term, int button, int col, int row, bool pressed, char *out_buf, size_t out_sz);
 
 #ifdef __cplusplus
 }
@@ -777,10 +829,126 @@ static void omaterm_switch_screen(omaterm_t *term, bool alt) {
 }
 
 /* --------------------------------------------------------------------------
+ * Unicode Character Width (Markus Kuhn / Unicode ranges)
+ * -------------------------------------------------------------------------- */
+
+struct omaterm_interval {
+    uint32_t first;
+    uint32_t last;
+};
+
+static int omaterm_in_interval(uint32_t ucs, const struct omaterm_interval *table, size_t max_idx) {
+    size_t min_idx = 0;
+    if (ucs < table[0].first || ucs > table[max_idx].last) return 0;
+    while (max_idx >= min_idx) {
+        size_t mid = (min_idx + max_idx) / 2;
+        if (ucs > table[mid].last) {
+            min_idx = mid + 1;
+        } else if (ucs < table[mid].first) {
+            if (mid == 0) return 0;
+            max_idx = mid - 1;
+        } else {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int omaterm_wcwidth(uint32_t ucs) {
+    /* Sorted list of non-overlapping intervals of zero-width / combining characters */
+    static const struct omaterm_interval combining[] = {
+        { 0x0300, 0x036F }, { 0x0483, 0x0489 }, { 0x0591, 0x05BD }, { 0x05BF, 0x05BF },
+        { 0x05C1, 0x05C2 }, { 0x05C4, 0x05C5 }, { 0x05C7, 0x05C7 }, { 0x0610, 0x061A },
+        { 0x064B, 0x065F }, { 0x0670, 0x0670 }, { 0x06D6, 0x06DC }, { 0x06DF, 0x06E4 },
+        { 0x06E7, 0x06E8 }, { 0x06EA, 0x06ED }, { 0x0711, 0x0711 }, { 0x0730, 0x074A },
+        { 0x07A6, 0x07B0 }, { 0x07EB, 0x07F3 }, { 0x0901, 0x0902 }, { 0x093C, 0x093C },
+        { 0x0941, 0x0948 }, { 0x094D, 0x094D }, { 0x0951, 0x0954 }, { 0x0962, 0x0963 },
+        { 0x0981, 0x0981 }, { 0x09BC, 0x09BC }, { 0x09C1, 0x09C4 }, { 0x09CD, 0x09CD },
+        { 0x09E2, 0x09E3 }, { 0x0A01, 0x0A02 }, { 0x0A3C, 0x0A3C }, { 0x0A41, 0x0A42 },
+        { 0x0A47, 0x0A48 }, { 0x0A4B, 0x0A4D }, { 0x0A70, 0x0A71 }, { 0x0A81, 0x0A82 },
+        { 0x0ABC, 0x0ABC }, { 0x0AC1, 0x0AC5 }, { 0x0AC7, 0x0AC8 }, { 0x0ACD, 0x0ACD },
+        { 0x0AE2, 0x0AE3 }, { 0x0B01, 0x0B01 }, { 0x0B3C, 0x0B3C }, { 0x0B3F, 0x0B3F },
+        { 0x0B41, 0x0B44 }, { 0x0B4D, 0x0B4D }, { 0x0B56, 0x0B56 }, { 0x0B62, 0x0B63 },
+        { 0x0B82, 0x0B82 }, { 0x0BC0, 0x0BC0 }, { 0x0BCD, 0x0BCD }, { 0x0C3E, 0x0C40 },
+        { 0x0C46, 0x0C48 }, { 0x0C4A, 0x0C4D }, { 0x0C55, 0x0C56 }, { 0x0CBC, 0x0CBC },
+        { 0x0CBF, 0x0CBF }, { 0x0CC6, 0x0CC6 }, { 0x0CCC, 0x0CCD }, { 0x0CE2, 0x0CE3 },
+        { 0x0D41, 0x0D44 }, { 0x0D4D, 0x0D4D }, { 0x0D62, 0x0D63 }, { 0x0DCA, 0x0DCA },
+        { 0x0DD2, 0x0DD4 }, { 0x0DD6, 0x0DD6 }, { 0x0E31, 0x0E31 }, { 0x0E34, 0x0E3A },
+        { 0x0E47, 0x0E4E }, { 0x0EB1, 0x0EB1 }, { 0x0EB4, 0x0EB9 }, { 0x0EBB, 0x0EBC },
+        { 0x0EC8, 0x0ECD }, { 0x0F18, 0x0F19 }, { 0x0F35, 0x0F35 }, { 0x0F37, 0x0F37 },
+        { 0x0F39, 0x0F39 }, { 0x0F71, 0x0F7E }, { 0x0F80, 0x0F84 }, { 0x0F86, 0x0F87 },
+        { 0x0F90, 0x0FBC }, { 0x0FC6, 0x0FC6 }, { 0x102D, 0x1030 }, { 0x1032, 0x1032 },
+        { 0x1036, 0x1037 }, { 0x1039, 0x1039 }, { 0x1058, 0x1059 }, { 0x1160, 0x11FF },
+        { 0x1712, 0x1714 }, { 0x1732, 0x1734 }, { 0x1752, 0x1753 }, { 0x1772, 0x1773 },
+        { 0x17B4, 0x17B5 }, { 0x17B7, 0x17BD }, { 0x17C6, 0x17C6 }, { 0x17C9, 0x17D3 },
+        { 0x17DD, 0x17DD }, { 0x180B, 0x180D }, { 0x18A9, 0x18A9 }, { 0x1920, 0x1922 },
+        { 0x1927, 0x1928 }, { 0x1932, 0x1932 }, { 0x1939, 0x193B }, { 0x1A17, 0x1A18 },
+        { 0x1B00, 0x1B03 }, { 0x1B34, 0x1B34 }, { 0x1B36, 0x1B3A }, { 0x1B3C, 0x1B3C },
+        { 0x1B42, 0x1B42 }, { 0x1B6B, 0x1B73 }, { 0x1DC0, 0x1DCA }, { 0x1DFE, 0x1DFF },
+        { 0x200B, 0x200F }, { 0x202A, 0x202E }, { 0x2060, 0x206F }, { 0x20D0, 0x20EF },
+        { 0x302A, 0x302F }, { 0x3099, 0x309A }, { 0xFE00, 0xFE0F }, { 0xFE20, 0xFE23 },
+        { 0xE0100, 0xE01EF }
+    };
+
+    /* Sorted list of intervals of East Asian Wide / Fullwidth characters (width = 2) */
+    static const struct omaterm_interval wide[] = {
+        { 0x1100, 0x115F }, { 0x231A, 0x231B }, { 0x2329, 0x232A }, { 0x23E9, 0x23EC },
+        { 0x23F0, 0x23F0 }, { 0x23F3, 0x23F3 }, { 0x25FD, 0x25FE }, { 0x2614, 0x2615 },
+        { 0x2648, 0x2653 }, { 0x267F, 0x267F }, { 0x2693, 0x2693 }, { 0x26A1, 0x26A1 },
+        { 0x26AA, 0x26AB }, { 0x26BD, 0x26BE }, { 0x26C4, 0x26C5 }, { 0x26CE, 0x26CE },
+        { 0x26D4, 0x26D4 }, { 0x26EA, 0x26EA }, { 0x26F2, 0x26F3 }, { 0x26F5, 0x26F5 },
+        { 0x26FA, 0x26FA }, { 0x26FD, 0x26FD }, { 0x2705, 0x2705 }, { 0x270A, 0x270B },
+        { 0x2728, 0x2728 }, { 0x274C, 0x274C }, { 0x274E, 0x274E }, { 0x2753, 0x2755 },
+        { 0x2757, 0x2757 }, { 0x2795, 0x2797 }, { 0x27B0, 0x27B0 }, { 0x27BF, 0x27BF },
+        { 0x2B1B, 0x2B1C }, { 0x2B50, 0x2B50 }, { 0x2B55, 0x2B55 }, { 0x2E80, 0x2FFF },
+        { 0x3000, 0x4DBF }, { 0x4E00, 0xA4C6 }, { 0xA960, 0xA97C }, { 0xAC00, 0xD7A3 },
+        { 0xF900, 0xFAFF }, { 0xFE10, 0xFE19 }, { 0xFE30, 0xFE6F }, { 0xFF01, 0xFF60 },
+        { 0xFFE0, 0xFFE6 }, { 0x1F000, 0x1F0FF }, { 0x1F100, 0x1F1FF }, { 0x1F200, 0x1F2FF },
+        { 0x1F300, 0x1F64F }, { 0x1F680, 0x1F6FF }, { 0x1F700, 0x1F77F }, { 0x1F780, 0x1F7FF },
+        { 0x1F800, 0x1F8FF }, { 0x1F900, 0x1F9FF }, { 0x1FA00, 0x1FA6F }, { 0x1FA70, 0x1FAFF },
+        { 0x20000, 0x2FFFD }, { 0x30000, 0x3FFFD }
+    };
+
+    if (ucs < 32 || (ucs >= 0x7F && ucs < 0xA0)) {
+        return 0;
+    }
+
+    if (omaterm_in_interval(ucs, combining, sizeof(combining)/sizeof(combining[0]) - 1)) {
+        return 0;
+    }
+
+    if (omaterm_in_interval(ucs, wide, sizeof(wide)/sizeof(wide[0]) - 1)) {
+        return 2;
+    }
+
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
  * Printing Codepoints
  * -------------------------------------------------------------------------- */
 
 static void omaterm_print_char(omaterm_t *term, uint32_t codepoint) {
+    int w = omaterm_wcwidth(codepoint);
+    if (w == 0) {
+        return; /* Zero-width combining mark: keep cell layout intact */
+    }
+
+    /* If 2-cell wide character lands on last column, wrap early because it cannot fit */
+    if (w == 2 && term->cursor_x == term->cols - 1) {
+        int idx = term->cursor_y * term->cols + term->cursor_x;
+        term->active_cells[idx] = omaterm_make_blank_cell(term);
+        term->dirty[term->cursor_y] = 1;
+
+        term->cursor_x = 0;
+        if (term->cursor_y == term->bottom_margin) {
+            omaterm_scroll_up(term, 1);
+        } else if (term->cursor_y < term->rows - 1) {
+            term->cursor_y++;
+        }
+        term->wrap_pending = false;
+    }
+
     if (term->wrap_pending && term->autowrap) {
         term->cursor_x = 0;
         if (term->cursor_y == term->bottom_margin) {
@@ -794,18 +962,47 @@ static void omaterm_print_char(omaterm_t *term, uint32_t codepoint) {
     omaterm_clamp_cursor(term);
 
     int idx = term->cursor_y * term->cols + term->cursor_x;
-    term->active_cells[idx].codepoint = codepoint;
-    term->active_cells[idx].fg = term->cur_fg;
-    term->active_cells[idx].bg = term->cur_bg;
-    term->active_cells[idx].attrs = term->cur_attrs;
-    term->dirty[term->cursor_y] = 1;
 
-    if (term->cursor_x + 1 >= term->cols) {
-        if (term->autowrap) {
-            term->wrap_pending = true;
+    if (w == 2) {
+        /* Lead cell */
+        term->active_cells[idx].codepoint = codepoint;
+        term->active_cells[idx].fg = term->cur_fg;
+        term->active_cells[idx].bg = term->cur_bg;
+        term->active_cells[idx].attrs = term->cur_attrs | OMATERM_ATTR_WIDE;
+
+        /* Tail continuation cell */
+        if (term->cursor_x + 1 < term->cols) {
+            term->active_cells[idx + 1].codepoint = 0;
+            term->active_cells[idx + 1].fg = term->cur_fg;
+            term->active_cells[idx + 1].bg = term->cur_bg;
+            term->active_cells[idx + 1].attrs = term->cur_attrs | OMATERM_ATTR_WIDE_TAIL;
+        }
+
+        term->dirty[term->cursor_y] = 1;
+
+        if (term->cursor_x + 2 >= term->cols) {
+            term->cursor_x = term->cols - 1;
+            if (term->autowrap) {
+                term->wrap_pending = true;
+            }
+        } else {
+            term->cursor_x += 2;
         }
     } else {
-        term->cursor_x++;
+        /* Normal 1-cell character */
+        term->active_cells[idx].codepoint = codepoint;
+        term->active_cells[idx].fg = term->cur_fg;
+        term->active_cells[idx].bg = term->cur_bg;
+        term->active_cells[idx].attrs = term->cur_attrs;
+        term->dirty[term->cursor_y] = 1;
+
+        if (term->cursor_x + 1 >= term->cols) {
+            if (term->autowrap) {
+                term->wrap_pending = true;
+            }
+        } else {
+            term->cursor_x++;
+        }
     }
 }
 
@@ -993,6 +1190,21 @@ static void omaterm_dispatch_csi(omaterm_t *term, char final_char) {
                     } else {
                         omaterm_restore_cursor(term);
                     }
+                    break;
+                case 1000: /* Normal Mouse Tracking */
+                    term->mouse_mode = enable ? OMATERM_MOUSE_NORMAL : OMATERM_MOUSE_NONE;
+                    break;
+                case 1002: /* Button-Event Motion Tracking */
+                    term->mouse_mode = enable ? OMATERM_MOUSE_DRAG : OMATERM_MOUSE_NONE;
+                    break;
+                case 1003: /* All Motion Tracking */
+                    term->mouse_mode = enable ? OMATERM_MOUSE_ANY : OMATERM_MOUSE_NONE;
+                    break;
+                case 1006: /* SGR Extended Coordinates */
+                    term->mouse_sgr = enable;
+                    break;
+                case 2004: /* Bracketed Paste Mode */
+                    term->bracketed_paste = enable;
                     break;
                 default:
                     break;
@@ -1213,6 +1425,15 @@ static void omaterm_dispatch_csi(omaterm_t *term, char final_char) {
         case 'l': { /* RM: Reset Mode */
             for (int i = 0; i < term->num_params; ++i) {
                 if (term->params[i] == 4) term->insert_mode = false;
+            }
+            break;
+        }
+        case 'q': { /* DECSCUSR: Set Cursor Style */
+            int style = (term->num_params > 0) ? term->params[0] : 1;
+            if (style >= 1 && style <= 6) {
+                term->cursor_shape = (omaterm_cursor_shape_t)style;
+            } else if (style == 0) {
+                term->cursor_shape = OMATERM_CURSOR_BLOCK_BLINK;
             }
             break;
         }
@@ -1508,6 +1729,10 @@ void omaterm_reset(omaterm_t *term) {
     term->alt_saved_fg = OMATERM_COLOR_DEFAULT;
     term->alt_saved_bg = OMATERM_COLOR_DEFAULT;
     term->alt_saved_attrs = 0;
+    term->cursor_shape = OMATERM_CURSOR_BLOCK_BLINK;
+    term->bracketed_paste = false;
+    term->mouse_mode = OMATERM_MOUSE_NONE;
+    term->mouse_sgr = false;
 
     term->title[0] = '\0';
     term->title_len = 0;
@@ -1726,6 +1951,37 @@ void omaterm_clear_dirty(omaterm_t *term) {
 
 const char *omaterm_title(const omaterm_t *term) {
     return term ? term->title : "";
+}
+
+omaterm_cursor_shape_t omaterm_cursor_shape(const omaterm_t *term) {
+    return term ? term->cursor_shape : OMATERM_CURSOR_BLOCK_BLINK;
+}
+
+bool omaterm_bracketed_paste(const omaterm_t *term) {
+    return term ? term->bracketed_paste : false;
+}
+
+omaterm_mouse_mode_t omaterm_mouse_mode(const omaterm_t *term) {
+    return term ? term->mouse_mode : OMATERM_MOUSE_NONE;
+}
+
+bool omaterm_mouse_sgr(const omaterm_t *term) {
+    return term ? term->mouse_sgr : false;
+}
+
+int omaterm_format_mouse(const omaterm_t *term, int button, int col, int row, bool pressed, char *out_buf, size_t out_sz) {
+    if (!term || !out_buf || out_sz < 16) return 0;
+    if (term->mouse_mode == OMATERM_MOUSE_NONE) return 0;
+
+    if (term->mouse_sgr) {
+        return snprintf(out_buf, out_sz, "\033[<%d;%d;%d%c",
+                        button, col + 1, row + 1, pressed ? 'M' : 'm');
+    } else {
+        int cb = button + 32;
+        int cx = (col + 1 <= 223) ? col + 1 + 32 : 255;
+        int cy = (row + 1 <= 223) ? row + 1 + 32 : 255;
+        return snprintf(out_buf, out_sz, "\033[M%c%c%c", (char)cb, (char)cx, (char)cy);
+    }
 }
 
 #endif /* OMATERM_IMPLEMENTATION */

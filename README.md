@@ -12,7 +12,11 @@ The library is a pure state engine and is completely decoupled from:
 
 - **Zero Dependencies:** Pure C99 / C89 and C++ compatible, standard libc only, overridable allocators (`OMATERM_MALLOC` / `OMATERM_FREE`).
 - **Paul Williams DEC ANSI Parser:** Robust, standards-compliant state machine from vt100.net (Ground, Escape, CSI, OSC).
-- **Streaming UTF-8 Decoder:** Decodes multibyte UTF-8 sequences on the fly into ready-to-render Unicode codepoints (`uint32_t codepoint`).
+- **Streaming UTF-8 Decoder & Wide Character Support:**
+  - Built-in `omaterm_wcwidth()` (zero locale dependencies).
+  - Proper 2-cell wide character handling (CJK ideographs, Emojis, fullwidth forms) with `OMATERM_ATTR_WIDE` and `OMATERM_ATTR_WIDE_TAIL`.
+  - Boundary autowrap when a 2-cell character reaches the last column.
+  - Zero-width combining mark handling.
 - **Dual Memory Model (STB-style):**
   - Dynamic: `omaterm_create(cols, rows)` / `omaterm_destroy(term)` (contiguous memory allocation, zero fragmentation).
   - Static / Arena: `omaterm_buffer_size(cols, rows)` and `omaterm_init(term, cols, rows, mem, size)` (zero runtime allocations).
@@ -24,6 +28,9 @@ The library is a pure state engine and is completely decoupled from:
   - 256-color palette (`\e[38;5;Nm` / `\e[48;5;Nm`).
   - 24-bit TrueColor RGB (`\e[38;2;R;G;Bm` / `\e[48;2;R;G;Bm`).
 - **SGR Text Styling:** Bold, Dim, Italic, Underline, Blink, Reverse / Inverse, Hidden, Strikethrough.
+- **Cursor Shapes (DECSCUSR):** Queryable active cursor shape (`\e[...q`) supporting blinking/steady block, underline, and bar (I-beam) for Vim/Neovim modes.
+- **Mouse Tracking Protocols:** Supports X10, normal (1000), drag (1002), any-event (1003), and SGR extended coordinates (1006) with helper `omaterm_format_mouse()`.
+- **Bracketed Paste Mode:** Full support for mode `?2004h` / `?2004l`.
 - **DEC Modes & Controls:**
   - Cursor navigation: `CUP`, `CUU`, `CUD`, `CUF`, `CUB`, `CNL`, `CPL`, `CHA`, `VPA`.
   - Screen & Line Erasing: `ED` (display), `EL` (line), `ECH` (characters).
