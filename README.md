@@ -10,7 +10,7 @@ The library is a pure state engine and is completely decoupled from:
 
 ## Features
 
-- **Zero Dependencies:** Pure C99 / C89 and C++ compatible, standard libc only, overridable allocators (`EAZYTERM_MALLOC` / `EAZYTERM_FREE`).
+- **Zero Dependencies:** Pure C99 and C++ compatible, standard libc only, overridable allocators (`EAZYTERM_MALLOC` / `EAZYTERM_FREE`).
 - **Paul Williams DEC ANSI Parser:** Robust, standards-compliant state machine from vt100.net (Ground, Escape, CSI, OSC).
 - **Streaming UTF-8 Decoder & Wide Character Support:**
   - Built-in `eazyterm_wcwidth()` (zero locale dependencies).
@@ -37,11 +37,11 @@ The library is a pure state engine and is completely decoupled from:
   - 24-bit TrueColor RGB (`\e[38;2;R;G;Bm` / `\e[48;2;R;G;Bm`).
 - **SGR Text Styling:** Bold, Dim, Italic, Underline, Blink, Reverse / Inverse, Hidden, Strikethrough.
 - **Cursor Shapes (DECSCUSR):** Queryable active cursor shape (`\e[...q`) supporting blinking/steady block, underline, and bar (I-beam) for Vim/Neovim modes.
-- **Mouse Tracking Protocols:** Supports X10, normal (1000), drag (1002), any-event (1003), and SGR extended coordinates (1006) with helper `eazyterm_format_mouse()`.
+- **Mouse Tracking Protocols:** Supports X10 (9), normal (1000), drag (1002), any-event (1003), and SGR extended coordinates (1006) with helper `eazyterm_format_mouse()`.
 - **Bracketed Paste Mode:** Full support for mode `?2004h` / `?2004l`.
 - **DEC Modes & Controls:**
   - Cursor navigation: `CUP`, `CUU`, `CUD`, `CUF`, `CUB`, `CNL`, `CPL`, `CHA`, `VPA`.
-  - Screen & Line Erasing: `ED` (display + `\e[3J` scrollback clear), `EL` (line), `ECH` (characters).
+  - Screen & Line Erasing: `ED` (display; `\e[3J` scrollback-only clear), `EL` (line), `ECH` (characters).
   - Scrolling: Scroll up / down (`SU` / `SD`), top/bottom scroll margins (`DECSTBM`).
   - Cursor Save / Restore (`DECSC` / `DECRC`, `\e7` / `\e8`, `CSI s` / `CSI u`, `CSI ? 1048 h/l`).
   - Autowrap delay mode (`DECAWM`) and cursor visibility toggle (`\e[?25h` / `\e[?25l`).

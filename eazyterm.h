@@ -93,7 +93,8 @@ typedef enum {
     EAZYTERM_MOUSE_NONE   = 0,
     EAZYTERM_MOUSE_NORMAL = 1, /* Mode 1000: button press and release */
     EAZYTERM_MOUSE_DRAG   = 2, /* Mode 1002: button-event motion tracking */
-    EAZYTERM_MOUSE_ANY    = 3  /* Mode 1003: all motion tracking */
+    EAZYTERM_MOUSE_ANY    = 3, /* Mode 1003: all motion tracking */
+    EAZYTERM_MOUSE_X10    = 4  /* Mode 9: X10 button press only */
 } eazyterm_mouse_mode_t;
 
 /*
@@ -180,6 +181,7 @@ typedef struct eazyterm {
 
     /* Dirty tracking (one byte per row) */
     uint8_t *dirty;
+    bool viewport_dirty;
 
     /* Tab stops (one byte per column) */
     uint8_t *tab_stops;
@@ -194,12 +196,15 @@ typedef struct eazyterm {
 
     /* UTF-8 decoder state */
     uint32_t utf8_codepoint;
+    uint32_t utf8_min;
     int utf8_state;
 
     /* DEC ANSI FSM state */
     int fsm_state;
     int params[16];
     int num_params;
+    uint16_t subparam_mask;
+    bool param_overflow;
     bool has_param;
     char prefix;
     char intermediate;
@@ -210,6 +215,7 @@ typedef struct eazyterm {
     eazyterm_cursor_shape_t cursor_shape;
     bool bracketed_paste;
     eazyterm_mouse_mode_t mouse_mode;
+    uint8_t mouse_mode_mask;
     bool mouse_sgr;
 
     /* Allocation info */
@@ -387,7 +393,7 @@ eazyterm_cursor_shape_t eazyterm_cursor_shape(const eazyterm_t *term);
 bool eazyterm_bracketed_paste(const eazyterm_t *term);
 
 /*
- * Mouse tracking queries (?1000h, ?1002h, ?1003h, ?1006h).
+ * Mouse tracking queries (?9h, ?1000h, ?1002h, ?1003h, ?1006h).
  */
 eazyterm_mouse_mode_t eazyterm_mouse_mode(const eazyterm_t *term);
 bool eazyterm_mouse_sgr(const eazyterm_t *term);
@@ -408,19 +414,29 @@ int eazyterm_format_mouse(const eazyterm_t *term, int button, int col, int row, 
  * ========================================================================== */
 #ifdef EAZYTERM_IMPLEMENTATION
 
-#ifndef EAZYTERM_MALLOC
+#if !defined(EAZYTERM_MALLOC) || !defined(EAZYTERM_FREE)
 #include <stdlib.h>
+#ifndef EAZYTERM_MALLOC
 #define EAZYTERM_MALLOC(sz) malloc(sz)
+#endif
+#ifndef EAZYTERM_FREE
 #define EAZYTERM_FREE(ptr)  free(ptr)
 #endif
+#endif
+
+#include <string.h>
 
 #ifndef EAZYTERM_MEMCPY
-#include <string.h>
 #define EAZYTERM_MEMCPY(dst, src, sz) memcpy(dst, src, sz)
+#endif
+#ifndef EAZYTERM_MEMSET
 #define EAZYTERM_MEMSET(dst, val, sz) memset(dst, val, sz)
+#endif
+#ifndef EAZYTERM_MEMMOVE
 #define EAZYTERM_MEMMOVE(dst, src, sz) memmove(dst, src, sz)
 #endif
 
+#include <limits.h>
 #include <stdio.h>
 
 /* Parser FSM States (Paul Williams DEC ANSI state machine) */
@@ -432,12 +448,102 @@ enum {
     EAZYTERM_STATE_CSI_PARAM,
     EAZYTERM_STATE_CSI_INTERMEDIATE,
     EAZYTERM_STATE_CSI_IGNORE,
-    EAZYTERM_STATE_OSC_STRING
+    EAZYTERM_STATE_OSC_STRING,
+    EAZYTERM_STATE_OSC_ESCAPE
 };
 
 /* --------------------------------------------------------------------------
  * Internal Helper Functions
  * -------------------------------------------------------------------------- */
+
+#define EAZYTERM_ALIGN_PAD 64
+
+struct eazyterm_cell_align_helper {
+    char c;
+    eazyterm_cell_t cell;
+};
+
+static bool eazyterm_mul_size(size_t a, size_t b, size_t *out) {
+    const size_t size_max = ~(size_t)0;
+    if (a != 0 && b > size_max / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool eazyterm_add_size(size_t a, size_t b, size_t *out) {
+    const size_t size_max = ~(size_t)0;
+    if (a > size_max - b) return false;
+    *out = a + b;
+    return true;
+}
+
+static bool eazyterm_calc_layout(int cols, int rows, int max_scrollback,
+                                 size_t *out_cells_sz, size_t *out_scroll_sz,
+                                 size_t *out_dirty_sz, size_t *out_tabs_sz,
+                                 size_t *out_total) {
+    if (cols <= 0 || rows <= 0) return false;
+    if (max_scrollback < 0) max_scrollback = 0;
+
+    size_t grid_cells = 0;
+    size_t cells_sz = 0;
+    size_t both_cells_sz = 0;
+    size_t scroll_cells = 0;
+    size_t scroll_sz = 0;
+    size_t dirty_sz = (size_t)rows * sizeof(uint8_t);
+    size_t tabs_sz = (size_t)cols * sizeof(uint8_t);
+    size_t total = 0;
+
+    if (!eazyterm_mul_size((size_t)cols, (size_t)rows, &grid_cells)) return false;
+    if (!eazyterm_mul_size(grid_cells, sizeof(eazyterm_cell_t), &cells_sz)) return false;
+    if (!eazyterm_mul_size(cells_sz, 2, &both_cells_sz)) return false;
+    if (!eazyterm_mul_size((size_t)cols, (size_t)max_scrollback, &scroll_cells)) return false;
+    if (!eazyterm_mul_size(scroll_cells, sizeof(eazyterm_cell_t), &scroll_sz)) return false;
+    if (!eazyterm_add_size(both_cells_sz, scroll_sz, &total)) return false;
+    if (!eazyterm_add_size(total, dirty_sz, &total)) return false;
+    if (!eazyterm_add_size(total, tabs_sz, &total)) return false;
+    if (!eazyterm_add_size(total, EAZYTERM_ALIGN_PAD, &total)) return false;
+
+    if (out_cells_sz)  *out_cells_sz = cells_sz;
+    if (out_scroll_sz) *out_scroll_sz = scroll_sz;
+    if (out_dirty_sz)  *out_dirty_sz = dirty_sz;
+    if (out_tabs_sz)   *out_tabs_sz = tabs_sz;
+    if (out_total)     *out_total = total;
+    return true;
+}
+
+static uint8_t *eazyterm_align_ptr(void *memory) {
+    size_t align = offsetof(struct eazyterm_cell_align_helper, cell);
+    uintptr_t addr = (uintptr_t)memory;
+    size_t pad = (align > 1) ? ((align - (size_t)(addr % align)) % align) : 0;
+    return (uint8_t *)memory + pad;
+}
+
+static int eazyterm_sat_add(int a, int b) {
+    if (b > 0 && a > INT_MAX - b) return INT_MAX;
+    if (b < 0 && a < INT_MIN - b) return INT_MIN;
+    return a + b;
+}
+
+static int eazyterm_sat_sub(int a, int b) {
+    if (b > 0 && a < INT_MIN + b) return INT_MIN;
+    if (b < 0 && a > INT_MAX + b) return INT_MAX;
+    return a - b;
+}
+
+static int eazyterm_scrollback_slot(const eazyterm_t *term, int logical) {
+    size_t cap = (size_t)term->max_scrollback;
+    size_t base = ((size_t)term->scrollback_head + cap - (size_t)term->scrollback_count) % cap;
+    return (int)((base + (size_t)logical) % cap);
+}
+
+static eazyterm_cell_t eazyterm_make_default_blank_cell(void) {
+    eazyterm_cell_t cell;
+    cell.codepoint = ' ';
+    cell.fg = EAZYTERM_COLOR_DEFAULT;
+    cell.bg = EAZYTERM_COLOR_DEFAULT;
+    cell.attrs = 0;
+    return cell;
+}
 
 static eazyterm_cell_t eazyterm_make_blank_cell(const eazyterm_t *term) {
     eazyterm_cell_t cell;
@@ -448,6 +554,21 @@ static eazyterm_cell_t eazyterm_make_blank_cell(const eazyterm_t *term) {
     return cell;
 }
 
+static void eazyterm_repair_wide_cell(eazyterm_cell_t *line, int cols, int col, eazyterm_cell_t blank) {
+    if (col < 0 || col >= cols) return;
+    if (line[col].attrs & EAZYTERM_ATTR_WIDE) {
+        if (col + 1 < cols && (line[col + 1].attrs & EAZYTERM_ATTR_WIDE_TAIL)) {
+            line[col + 1] = blank;
+        }
+        line[col] = blank;
+    } else if (line[col].attrs & EAZYTERM_ATTR_WIDE_TAIL) {
+        if (col > 0 && (line[col - 1].attrs & EAZYTERM_ATTR_WIDE)) {
+            line[col - 1] = blank;
+        }
+        line[col] = blank;
+    }
+}
+
 static void eazyterm_clear_line_range(eazyterm_t *term, int row, int start_col, int end_col) {
     if (row < 0 || row >= term->rows) return;
     if (start_col < 0) start_col = 0;
@@ -455,7 +576,13 @@ static void eazyterm_clear_line_range(eazyterm_t *term, int row, int start_col, 
     if (start_col > end_col) return;
 
     eazyterm_cell_t blank = eazyterm_make_blank_cell(term);
-    eazyterm_cell_t *line = &term->active_cells[row * term->cols];
+    eazyterm_cell_t *line = &term->active_cells[(size_t)row * (size_t)term->cols];
+    if (start_col > 0 && (line[start_col].attrs & EAZYTERM_ATTR_WIDE_TAIL)) {
+        eazyterm_repair_wide_cell(line, term->cols, start_col, blank);
+    }
+    if (end_col + 1 < term->cols && (line[end_col].attrs & EAZYTERM_ATTR_WIDE)) {
+        eazyterm_repair_wide_cell(line, term->cols, end_col, blank);
+    }
     for (int x = start_col; x <= end_col; ++x) {
         line[x] = blank;
     }
@@ -477,8 +604,13 @@ static void eazyterm_push_scrollback(eazyterm_t *term, const eazyterm_cell_t *li
     }
 
     /* If user is scrolled back into history, keep the view pinned to the same content */
-    if (term->viewport_offset > 0 && term->viewport_offset < term->max_scrollback) {
-        term->viewport_offset++;
+    if (term->viewport_offset > 0) {
+        if (term->viewport_offset < term->max_scrollback) {
+            term->viewport_offset++;
+        } else {
+            /* Ring buffer is full at the oldest line; displayed scrollback shifts up by 1 */
+            term->viewport_dirty = true;
+        }
     }
 }
 
@@ -503,8 +635,8 @@ static void eazyterm_scroll_up(eazyterm_t *term, int count, bool to_scrollback) 
 
     eazyterm_cell_t *grid = term->active_cells;
     if (lines_to_move > 0) {
-        EAZYTERM_MEMMOVE(&grid[top * term->cols],
-                        &grid[(top + count) * term->cols],
+        EAZYTERM_MEMMOVE(&grid[(size_t)top * (size_t)term->cols],
+                        &grid[(size_t)(top + count) * (size_t)term->cols],
                         (size_t)lines_to_move * (size_t)term->cols * sizeof(eazyterm_cell_t));
     }
 
@@ -528,8 +660,8 @@ static void eazyterm_scroll_down(eazyterm_t *term, int count) {
 
     eazyterm_cell_t *grid = term->active_cells;
     if (lines_to_move > 0) {
-        EAZYTERM_MEMMOVE(&grid[(top + count) * term->cols],
-                        &grid[top * term->cols],
+        EAZYTERM_MEMMOVE(&grid[(size_t)(top + count) * (size_t)term->cols],
+                        &grid[(size_t)top * (size_t)term->cols],
                         (size_t)lines_to_move * (size_t)term->cols * sizeof(eazyterm_cell_t));
     }
 
@@ -588,33 +720,44 @@ static void eazyterm_restore_cursor(eazyterm_t *term) {
     eazyterm_clamp_cursor(term);
 }
 
-static void eazyterm_switch_screen(eazyterm_t *term, bool alt) {
+static void eazyterm_switch_screen(eazyterm_t *term, bool alt, bool save_cursor, bool clear_on_enter) {
     if (term->is_alt == alt) return;
 
     if (alt) {
-        /* Save cursor on primary screen before switching */
-        eazyterm_save_cursor(term);
+        if (save_cursor) {
+            eazyterm_save_cursor(term);
+        }
 
         term->is_alt = true;
         term->active_cells = term->alt_cells;
         term->viewport_offset = 0;
+        term->viewport_dirty = false;
 
-        /* Clear alternate buffer on switch */
-        eazyterm_cell_t blank = eazyterm_make_blank_cell(term);
-        size_t total = (size_t)term->cols * (size_t)term->rows;
-        for (size_t i = 0; i < total; ++i) {
-            term->alt_cells[i] = blank;
+        if (clear_on_enter) {
+            eazyterm_cell_t blank = eazyterm_make_default_blank_cell();
+            size_t total = (size_t)term->cols * (size_t)term->rows;
+            for (size_t i = 0; i < total; ++i) {
+                term->alt_cells[i] = blank;
+            }
         }
-        term->cursor_x = 0;
-        term->cursor_y = 0;
+        if (save_cursor) {
+            term->cursor_x = 0;
+            term->cursor_y = term->origin_mode ? term->top_margin : 0;
+        }
         term->wrap_pending = false;
+        eazyterm_clamp_cursor(term);
     } else {
         term->is_alt = false;
         term->active_cells = term->primary_cells;
         term->viewport_offset = 0;
+        term->viewport_dirty = false;
 
-        /* Restore cursor on primary screen */
-        eazyterm_restore_cursor(term);
+        if (save_cursor) {
+            eazyterm_restore_cursor(term);
+        } else {
+            term->wrap_pending = false;
+            eazyterm_clamp_cursor(term);
+        }
     }
 
     for (int y = 0; y < term->rows; ++y) {
@@ -727,22 +870,11 @@ static void eazyterm_print_char(eazyterm_t *term, uint32_t codepoint) {
     if (w == 0) {
         return; /* Zero-width combining mark: keep cell layout intact */
     }
-
-    /* If 2-cell wide character lands on last column, wrap early because it cannot fit */
-    if (w == 2 && term->cursor_x == term->cols - 1) {
-        int idx = term->cursor_y * term->cols + term->cursor_x;
-        term->active_cells[idx] = eazyterm_make_blank_cell(term);
-        term->dirty[term->cursor_y] = 1;
-
-        term->cursor_x = 0;
-        if (term->cursor_y == term->bottom_margin) {
-            eazyterm_scroll_up(term, 1, true);
-        } else if (term->cursor_y < term->rows - 1) {
-            term->cursor_y++;
-        }
-        term->wrap_pending = false;
+    if (term->cols <= 0 || term->rows <= 0) {
+        return;
     }
 
+    /* Handle deferred autowrap from previous character before wide-char edge check */
     if (term->wrap_pending && term->autowrap) {
         term->cursor_x = 0;
         if (term->cursor_y == term->bottom_margin) {
@@ -755,22 +887,67 @@ static void eazyterm_print_char(eazyterm_t *term, uint32_t codepoint) {
 
     eazyterm_clamp_cursor(term);
 
-    int idx = term->cursor_y * term->cols + term->cursor_x;
+    /* If a 2-cell wide character cannot fit at the last column, wrap early when autowrap is on */
+    bool can_fit_wide = (w == 2 && term->cols >= 2);
+    eazyterm_cell_t blank = eazyterm_make_blank_cell(term);
+    if (can_fit_wide && term->cursor_x == term->cols - 1) {
+        if (term->autowrap) {
+            eazyterm_cell_t *cur_line = &term->active_cells[(size_t)term->cursor_y * (size_t)term->cols];
+            eazyterm_repair_wide_cell(cur_line, term->cols, term->cursor_x, blank);
+            cur_line[term->cursor_x] = blank;
+            term->dirty[term->cursor_y] = 1;
 
-    if (w == 2) {
+            term->cursor_x = 0;
+            if (term->cursor_y == term->bottom_margin) {
+                eazyterm_scroll_up(term, 1, true);
+            } else if (term->cursor_y < term->rows - 1) {
+                term->cursor_y++;
+            }
+            term->wrap_pending = false;
+        } else {
+            can_fit_wide = false;
+        }
+    }
+
+    eazyterm_clamp_cursor(term);
+
+    int cell_w = can_fit_wide ? 2 : 1;
+    eazyterm_cell_t *line = &term->active_cells[(size_t)term->cursor_y * (size_t)term->cols];
+
+    /* Insert mode (IRM, CSI 4 h): shift existing cells right before writing */
+    if (term->insert_mode) {
+        int avail = term->cols - term->cursor_x;
+        int shift = (cell_w < avail) ? cell_w : avail;
+        int count = avail - shift;
+        eazyterm_repair_wide_cell(line, term->cols, term->cursor_x, blank);
+        if (count > 0 && (line[term->cols - shift - 1].attrs & EAZYTERM_ATTR_WIDE)) {
+            line[term->cols - shift - 1] = blank;
+        }
+        if (count > 0) {
+            EAZYTERM_MEMMOVE(&line[term->cursor_x + shift],
+                             &line[term->cursor_x],
+                             (size_t)count * sizeof(eazyterm_cell_t));
+        }
+    }
+
+    /* Clear paired halves of any wide character being overwritten */
+    eazyterm_repair_wide_cell(line, term->cols, term->cursor_x, blank);
+    if (cell_w == 2) {
+        eazyterm_repair_wide_cell(line, term->cols, term->cursor_x + 1, blank);
+    }
+
+    if (cell_w == 2) {
         /* Lead cell */
-        term->active_cells[idx].codepoint = codepoint;
-        term->active_cells[idx].fg = term->cur_fg;
-        term->active_cells[idx].bg = term->cur_bg;
-        term->active_cells[idx].attrs = term->cur_attrs | EAZYTERM_ATTR_WIDE;
+        line[term->cursor_x].codepoint = codepoint;
+        line[term->cursor_x].fg = term->cur_fg;
+        line[term->cursor_x].bg = term->cur_bg;
+        line[term->cursor_x].attrs = term->cur_attrs | EAZYTERM_ATTR_WIDE;
 
         /* Tail continuation cell */
-        if (term->cursor_x + 1 < term->cols) {
-            term->active_cells[idx + 1].codepoint = 0;
-            term->active_cells[idx + 1].fg = term->cur_fg;
-            term->active_cells[idx + 1].bg = term->cur_bg;
-            term->active_cells[idx + 1].attrs = term->cur_attrs | EAZYTERM_ATTR_WIDE_TAIL;
-        }
+        line[term->cursor_x + 1].codepoint = 0;
+        line[term->cursor_x + 1].fg = term->cur_fg;
+        line[term->cursor_x + 1].bg = term->cur_bg;
+        line[term->cursor_x + 1].attrs = term->cur_attrs | EAZYTERM_ATTR_WIDE_TAIL;
 
         term->dirty[term->cursor_y] = 1;
 
@@ -783,11 +960,11 @@ static void eazyterm_print_char(eazyterm_t *term, uint32_t codepoint) {
             term->cursor_x += 2;
         }
     } else {
-        /* Normal 1-cell character */
-        term->active_cells[idx].codepoint = codepoint;
-        term->active_cells[idx].fg = term->cur_fg;
-        term->active_cells[idx].bg = term->cur_bg;
-        term->active_cells[idx].attrs = term->cur_attrs;
+        /* Normal 1-cell character (or wide char degraded to 1 cell when it cannot fit) */
+        line[term->cursor_x].codepoint = codepoint;
+        line[term->cursor_x].fg = term->cur_fg;
+        line[term->cursor_x].bg = term->cur_bg;
+        line[term->cursor_x].attrs = term->cur_attrs;
         term->dirty[term->cursor_y] = 1;
 
         if (term->cursor_x + 1 >= term->cols) {
@@ -844,6 +1021,56 @@ static void eazyterm_execute_c0(eazyterm_t *term, uint8_t byte) {
  * SGR Dispatcher (\e[...m)
  * -------------------------------------------------------------------------- */
 
+static void eazyterm_apply_extended_color(eazyterm_color_t *target, const int *params, int count, bool colon_form, int *io_index, int num_params) {
+    if (colon_form) {
+        if (count >= 2 && params[1] == 5) {
+            int idx = params[2];
+            if (idx >= 0 && idx <= 255) {
+                *target = EAZYTERM_COLOR_PALETTE(idx);
+            }
+        } else if (count == 4 && params[1] == 2) {
+            int r = params[2], g = params[3], b = params[4];
+            if (r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255) {
+                *target = EAZYTERM_COLOR_RGB(r, g, b);
+            }
+        } else if (count >= 5 && params[1] == 2) {
+            /* ITU T.416: 38:2:<colorspace>:R:G:B[:...] */
+            int r = params[3], g = params[4], b = params[5];
+            if (r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255) {
+                *target = EAZYTERM_COLOR_RGB(r, g, b);
+            }
+        }
+        return;
+    }
+
+    int i = *io_index;
+    if (i + 1 >= num_params) return;
+
+    if (params[1] == 5) {
+        if (i + 2 < num_params) {
+            int idx = params[2];
+            if (idx >= 0 && idx <= 255) {
+                *target = EAZYTERM_COLOR_PALETTE(idx);
+            }
+            *io_index = i + 2;
+        } else {
+            /* Consume trailing '5' so truncated 38;5 / 48;5 does not leak as blink */
+            *io_index = num_params - 1;
+        }
+    } else if (params[1] == 2) {
+        if (i + 4 < num_params) {
+            int r = params[2], g = params[3], b = params[4];
+            if (r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255) {
+                *target = EAZYTERM_COLOR_RGB(r, g, b);
+            }
+            *io_index = i + 4;
+        } else {
+            /* Consume truncated 38;2;... / 48;2;... args so they do not leak as SGR attrs */
+            *io_index = num_params - 1;
+        }
+    }
+}
+
 static void eazyterm_dispatch_sgr(eazyterm_t *term) {
     if (term->num_params == 0) {
         /* Default \e[m resets everything */
@@ -854,7 +1081,31 @@ static void eazyterm_dispatch_sgr(eazyterm_t *term) {
     }
 
     for (int i = 0; i < term->num_params; ++i) {
+        int group_end = i + 1;
+        while (group_end < term->num_params && (term->subparam_mask & (1u << group_end))) {
+            group_end++;
+        }
+        int sub_count = group_end - i - 1;
         int p = term->params[i];
+
+        if (sub_count > 0) {
+            if (p == 4) {
+                int style = term->params[i + 1];
+                if (style == 0) {
+                    term->cur_attrs &= (uint16_t)~EAZYTERM_ATTR_UNDERLINE;
+                } else if (style >= 1 && style <= 5) {
+                    term->cur_attrs |= EAZYTERM_ATTR_UNDERLINE;
+                }
+            } else if (p == 38) {
+                eazyterm_apply_extended_color(&term->cur_fg, &term->params[i], sub_count, true, &i, term->num_params);
+            } else if (p == 48) {
+                eazyterm_apply_extended_color(&term->cur_bg, &term->params[i], sub_count, true, &i, term->num_params);
+            }
+            /* Skip the rest of the colon-separated subparameter group */
+            i = group_end - 1;
+            continue;
+        }
+
         switch (p) {
             case 0:
                 term->cur_fg = EAZYTERM_COLOR_DEFAULT;
@@ -885,15 +1136,7 @@ static void eazyterm_dispatch_sgr(eazyterm_t *term) {
                 term->cur_fg = EAZYTERM_COLOR_PALETTE(p - 30);
                 break;
             case 38: /* Extended FG (256 or TrueColor) */
-                if (i + 2 < term->num_params && term->params[i + 1] == 5) {
-                    /* 38;5;idx */
-                    term->cur_fg = EAZYTERM_COLOR_PALETTE(term->params[i + 2]);
-                    i += 2;
-                } else if (i + 4 < term->num_params && term->params[i + 1] == 2) {
-                    /* 38;2;r;g;b */
-                    term->cur_fg = EAZYTERM_COLOR_RGB(term->params[i + 2], term->params[i + 3], term->params[i + 4]);
-                    i += 4;
-                }
+                eazyterm_apply_extended_color(&term->cur_fg, &term->params[i], 0, false, &i, term->num_params);
                 break;
             case 39:
                 term->cur_fg = EAZYTERM_COLOR_DEFAULT;
@@ -905,15 +1148,7 @@ static void eazyterm_dispatch_sgr(eazyterm_t *term) {
                 term->cur_bg = EAZYTERM_COLOR_PALETTE(p - 40);
                 break;
             case 48: /* Extended BG (256 or TrueColor) */
-                if (i + 2 < term->num_params && term->params[i + 1] == 5) {
-                    /* 48;5;idx */
-                    term->cur_bg = EAZYTERM_COLOR_PALETTE(term->params[i + 2]);
-                    i += 2;
-                } else if (i + 4 < term->num_params && term->params[i + 1] == 2) {
-                    /* 48;2;r;g;b */
-                    term->cur_bg = EAZYTERM_COLOR_RGB(term->params[i + 2], term->params[i + 3], term->params[i + 4]);
-                    i += 4;
-                }
+                eazyterm_apply_extended_color(&term->cur_bg, &term->params[i], 0, false, &i, term->num_params);
                 break;
             case 49:
                 term->cur_bg = EAZYTERM_COLOR_DEFAULT;
@@ -952,6 +1187,7 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
     term->wrap_pending = false;
 
     if (term->prefix == '?') {
+        if (term->intermediate != 0) return;
         /* DEC Private Modes */
         for (int i = 0; i < term->num_params; ++i) {
             int mode = term->params[i];
@@ -973,10 +1209,14 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
                 case 25: /* Cursor Visibility (DECTCEM) */
                     term->cursor_visible = enable;
                     break;
-                case 47:
-                case 1047:
-                case 1049: /* Alternate Screen Buffer */
-                    eazyterm_switch_screen(term, enable);
+                case 47: /* Alternate Screen Buffer (no cursor save/restore, no clear) */
+                    eazyterm_switch_screen(term, enable, false, false);
+                    break;
+                case 1047: /* Alternate Screen Buffer (clear on enter, no cursor save/restore) */
+                    eazyterm_switch_screen(term, enable, false, true);
+                    break;
+                case 1049: /* Alternate Screen Buffer (save/restore cursor, clear on enter) */
+                    eazyterm_switch_screen(term, enable, true, true);
                     break;
                 case 1048: /* Save / Restore Cursor */
                     if (enable) {
@@ -985,15 +1225,31 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
                         eazyterm_restore_cursor(term);
                     }
                     break;
+                case 9:    /* X10 Mouse Tracking */
                 case 1000: /* Normal Mouse Tracking */
-                    term->mouse_mode = enable ? EAZYTERM_MOUSE_NORMAL : EAZYTERM_MOUSE_NONE;
-                    break;
                 case 1002: /* Button-Event Motion Tracking */
-                    term->mouse_mode = enable ? EAZYTERM_MOUSE_DRAG : EAZYTERM_MOUSE_NONE;
+                case 1003: { /* All Motion Tracking */
+                    uint8_t bit = (mode == 9) ? (1u << 0) :
+                                  (mode == 1000) ? (1u << 1) :
+                                  (mode == 1002) ? (1u << 2) : (1u << 3);
+                    if (enable) {
+                        term->mouse_mode_mask |= bit;
+                    } else {
+                        term->mouse_mode_mask &= (uint8_t)~bit;
+                    }
+                    if (term->mouse_mode_mask & (1u << 3)) {
+                        term->mouse_mode = EAZYTERM_MOUSE_ANY;
+                    } else if (term->mouse_mode_mask & (1u << 2)) {
+                        term->mouse_mode = EAZYTERM_MOUSE_DRAG;
+                    } else if (term->mouse_mode_mask & (1u << 1)) {
+                        term->mouse_mode = EAZYTERM_MOUSE_NORMAL;
+                    } else if (term->mouse_mode_mask & (1u << 0)) {
+                        term->mouse_mode = EAZYTERM_MOUSE_X10;
+                    } else {
+                        term->mouse_mode = EAZYTERM_MOUSE_NONE;
+                    }
                     break;
-                case 1003: /* All Motion Tracking */
-                    term->mouse_mode = enable ? EAZYTERM_MOUSE_ANY : EAZYTERM_MOUSE_NONE;
-                    break;
+                }
                 case 1006: /* SGR Extended Coordinates */
                     term->mouse_sgr = enable;
                     break;
@@ -1007,42 +1263,60 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
         return;
     }
 
+    /* Ignore unsupported private prefixes ('>', '=', '<') */
+    if (term->prefix != 0) {
+        return;
+    }
+
+    /* Only DECSCUSR (CSI Ps SP q) uses an intermediate byte */
+    if (term->intermediate != 0) {
+        if (term->intermediate == ' ' && final_char == 'q') {
+            int style = (term->num_params > 0) ? term->params[0] : 1;
+            if (style >= 1 && style <= 6) {
+                term->cursor_shape = (eazyterm_cursor_shape_t)style;
+            } else if (style == 0) {
+                term->cursor_shape = EAZYTERM_CURSOR_BLOCK_BLINK;
+            }
+        }
+        return;
+    }
+
     switch (final_char) {
         case 'A': { /* CUU: Cursor Up */
             int n = eazyterm_get_param(term, 0, 1);
-            term->cursor_y -= n;
+            term->cursor_y = eazyterm_sat_sub(term->cursor_y, n);
             eazyterm_clamp_cursor(term);
             break;
         }
         case 'B': { /* CUD: Cursor Down */
             int n = eazyterm_get_param(term, 0, 1);
-            term->cursor_y += n;
+            term->cursor_y = eazyterm_sat_add(term->cursor_y, n);
             eazyterm_clamp_cursor(term);
             break;
         }
         case 'C': { /* CUF: Cursor Forward */
             int n = eazyterm_get_param(term, 0, 1);
-            term->cursor_x += n;
+            term->cursor_x = eazyterm_sat_add(term->cursor_x, n);
             eazyterm_clamp_cursor(term);
             break;
         }
         case 'D': { /* CUB: Cursor Back */
             int n = eazyterm_get_param(term, 0, 1);
-            term->cursor_x -= n;
+            term->cursor_x = eazyterm_sat_sub(term->cursor_x, n);
             eazyterm_clamp_cursor(term);
             break;
         }
         case 'E': { /* CNL: Cursor Next Line */
             int n = eazyterm_get_param(term, 0, 1);
             term->cursor_x = 0;
-            term->cursor_y += n;
+            term->cursor_y = eazyterm_sat_add(term->cursor_y, n);
             eazyterm_clamp_cursor(term);
             break;
         }
         case 'F': { /* CPL: Cursor Previous Line */
             int n = eazyterm_get_param(term, 0, 1);
             term->cursor_x = 0;
-            term->cursor_y -= n;
+            term->cursor_y = eazyterm_sat_sub(term->cursor_y, n);
             eazyterm_clamp_cursor(term);
             break;
         }
@@ -1058,7 +1332,7 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
             int r = eazyterm_get_param(term, 0, 1) - 1;
             int c = eazyterm_get_param(term, 1, 1) - 1;
             if (term->origin_mode) {
-                term->cursor_y = term->top_margin + r;
+                term->cursor_y = eazyterm_sat_add(term->top_margin, r);
             } else {
                 term->cursor_y = r;
             }
@@ -1086,10 +1360,7 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
                     eazyterm_clear_line_range(term, y, 0, term->cols - 1);
                 }
             } else if (mode == 3) {
-                /* Entire screen + scrollback buffer (xterm extension) */
-                for (int y = 0; y < term->rows; ++y) {
-                    eazyterm_clear_line_range(term, y, 0, term->cols - 1);
-                }
+                /* Scrollback buffer only (xterm extension) */
                 eazyterm_scrollback_clear(term);
             }
             break;
@@ -1127,9 +1398,13 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
         }
         case 'P': { /* DCH: Delete Characters */
             int n = eazyterm_get_param(term, 0, 1);
-            if (n > term->cols - term->cursor_x) n = term->cols - term->cursor_x;
-            int count = term->cols - term->cursor_x - n;
-            eazyterm_cell_t *line = &term->active_cells[term->cursor_y * term->cols];
+            int avail = term->cols - term->cursor_x;
+            if (n > avail) n = avail;
+            int count = avail - n;
+            eazyterm_cell_t *line = &term->active_cells[(size_t)term->cursor_y * (size_t)term->cols];
+            eazyterm_cell_t blank = eazyterm_make_blank_cell(term);
+            eazyterm_repair_wide_cell(line, term->cols, term->cursor_x, blank);
+            eazyterm_repair_wide_cell(line, term->cols, term->cursor_x + n - 1, blank);
             if (count > 0) {
                 EAZYTERM_MEMMOVE(&line[term->cursor_x], &line[term->cursor_x + n], (size_t)count * sizeof(eazyterm_cell_t));
             }
@@ -1138,9 +1413,15 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
         }
         case '@': { /* ICH: Insert Characters */
             int n = eazyterm_get_param(term, 0, 1);
-            if (n > term->cols - term->cursor_x) n = term->cols - term->cursor_x;
-            int count = term->cols - term->cursor_x - n;
-            eazyterm_cell_t *line = &term->active_cells[term->cursor_y * term->cols];
+            int avail = term->cols - term->cursor_x;
+            if (n > avail) n = avail;
+            int count = avail - n;
+            eazyterm_cell_t *line = &term->active_cells[(size_t)term->cursor_y * (size_t)term->cols];
+            eazyterm_cell_t blank = eazyterm_make_blank_cell(term);
+            eazyterm_repair_wide_cell(line, term->cols, term->cursor_x, blank);
+            if (count > 0 && (line[term->cols - n - 1].attrs & EAZYTERM_ATTR_WIDE)) {
+                line[term->cols - n - 1] = blank;
+            }
             if (count > 0) {
                 EAZYTERM_MEMMOVE(&line[term->cursor_x + n], &line[term->cursor_x], (size_t)count * sizeof(eazyterm_cell_t));
             }
@@ -1149,6 +1430,8 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
         }
         case 'X': { /* ECH: Erase Characters */
             int n = eazyterm_get_param(term, 0, 1);
+            int avail = term->cols - term->cursor_x;
+            if (n > avail) n = avail;
             eazyterm_clear_line_range(term, term->cursor_y, term->cursor_x, term->cursor_x + n - 1);
             break;
         }
@@ -1164,7 +1447,7 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
         }
         case 'd': { /* VPA: Line Position Absolute */
             int row = eazyterm_get_param(term, 0, 1) - 1;
-            term->cursor_y = row;
+            term->cursor_y = term->origin_mode ? eazyterm_sat_add(term->top_margin, row) : row;
             eazyterm_clamp_cursor(term);
             break;
         }
@@ -1177,13 +1460,9 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
             int bot = (term->num_params > 1 && term->params[1] > 0) ? term->params[1] - 1 : term->rows - 1;
             if (top < 0) top = 0;
             if (bot >= term->rows) bot = term->rows - 1;
-            if (top < bot) {
-                term->top_margin = top;
-                term->bottom_margin = bot;
-            } else {
-                term->top_margin = 0;
-                term->bottom_margin = term->rows - 1;
-            }
+            if (top >= bot) break;
+            term->top_margin = top;
+            term->bottom_margin = bot;
             term->cursor_x = 0;
             term->cursor_y = term->origin_mode ? term->top_margin : 0;
             break;
@@ -1201,8 +1480,9 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
             if (cmd == 6 && term->write_cb) {
                 /* Cursor Position Report (CPR): \e[row;colR */
                 char reply[32];
-                int n = snprintf(reply, sizeof(reply), "\033[%d;%dR", term->cursor_y + 1, term->cursor_x + 1);
-                if (n > 0) {
+                int report_row = term->origin_mode ? (term->cursor_y - term->top_margin + 1) : (term->cursor_y + 1);
+                int n = snprintf(reply, sizeof(reply), "\033[%d;%dR", report_row, term->cursor_x + 1);
+                if (n > 0 && (size_t)n < sizeof(reply)) {
                     term->write_cb(reply, (size_t)n, term->write_user_data);
                 }
             }
@@ -1228,15 +1508,6 @@ static void eazyterm_dispatch_csi(eazyterm_t *term, char final_char) {
             }
             break;
         }
-        case 'q': { /* DECSCUSR: Set Cursor Style */
-            int style = (term->num_params > 0) ? term->params[0] : 1;
-            if (style >= 1 && style <= 6) {
-                term->cursor_shape = (eazyterm_cursor_shape_t)style;
-            } else if (style == 0) {
-                term->cursor_shape = EAZYTERM_CURSOR_BLOCK_BLINK;
-            }
-            break;
-        }
         default:
             break;
     }
@@ -1252,10 +1523,17 @@ static void eazyterm_dispatch_osc(eazyterm_t *term) {
     /* Format is typically: <num>;<text> */
     char *semicolon = strchr(term->osc_buf, ';');
     if (semicolon) {
+        if (semicolon == term->osc_buf) return;
         int cmd = 0;
         for (const char *p = term->osc_buf; p < semicolon; ++p) {
-            if (*p >= '0' && *p <= '9') {
-                cmd = cmd * 10 + (*p - '0');
+            if (*p < '0' || *p > '9') {
+                return;
+            }
+            int digit = *p - '0';
+            if (cmd > (INT_MAX - digit) / 10) {
+                cmd = INT_MAX;
+            } else {
+                cmd = cmd * 10 + digit;
             }
         }
         const char *text = semicolon + 1;
@@ -1274,14 +1552,64 @@ static void eazyterm_dispatch_osc(eazyterm_t *term) {
  * DEC ANSI Parser FSM
  * -------------------------------------------------------------------------- */
 
+static void eazyterm_reset_utf8(eazyterm_t *term) {
+    term->utf8_codepoint = 0;
+    term->utf8_min = 0;
+    term->utf8_state = 0;
+}
+
+static void eazyterm_decode_utf8(eazyterm_t *term, uint8_t b) {
+    if (term->utf8_state != 0) {
+        if ((b & 0xC0) == 0x80) {
+            term->utf8_codepoint = (term->utf8_codepoint << 6) | (uint32_t)(b & 0x3F);
+            term->utf8_state--;
+            if (term->utf8_state == 0) {
+                uint32_t cp = term->utf8_codepoint;
+                /* Reject overlong encodings, UTF-16 surrogates, and > U+10FFFF */
+                if (cp >= term->utf8_min && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                    eazyterm_print_char(term, cp);
+                }
+                eazyterm_reset_utf8(term);
+            }
+            return;
+        }
+        /* Malformed continuation: abort sequence and re-evaluate b as a new lead byte */
+        eazyterm_reset_utf8(term);
+    }
+
+    if (b < 0x80) {
+        eazyterm_print_char(term, (uint32_t)b);
+    } else if (b >= 0xC2 && b <= 0xDF) {
+        term->utf8_codepoint = (uint32_t)(b & 0x1F);
+        term->utf8_state = 1;
+        term->utf8_min = 0x80;
+    } else if (b >= 0xE0 && b <= 0xEF) {
+        term->utf8_codepoint = (uint32_t)(b & 0x0F);
+        term->utf8_state = 2;
+        term->utf8_min = 0x800;
+    } else if (b >= 0xF0 && b <= 0xF4) {
+        term->utf8_codepoint = (uint32_t)(b & 0x07);
+        term->utf8_state = 3;
+        term->utf8_min = 0x10000;
+    } else {
+        /* Invalid lead byte (0x80..0xC1, 0xF5..0xFF), ignore */
+    }
+}
+
 static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
     /* 1. Global state transitions (CAN, SUB, ESC) */
     if (b == 0x18 || b == 0x1A) { /* CAN / SUB aborts current sequence */
+        eazyterm_reset_utf8(term);
         term->fsm_state = EAZYTERM_STATE_GROUND;
         return;
     }
-    if (b == 0x1B) { /* ESC enters ESCAPE state from anywhere */
-        term->fsm_state = EAZYTERM_STATE_ESCAPE;
+    if (b == 0x1B) { /* ESC enters ESCAPE (or OSC_ESCAPE to recognize ST = ESC \) */
+        eazyterm_reset_utf8(term);
+        if (term->fsm_state == EAZYTERM_STATE_OSC_STRING) {
+            term->fsm_state = EAZYTERM_STATE_OSC_ESCAPE;
+        } else {
+            term->fsm_state = EAZYTERM_STATE_ESCAPE;
+        }
         return;
     }
 
@@ -1295,45 +1623,29 @@ static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
             return;
         }
     } else if (b < 0x20) {
+        if (term->fsm_state == EAZYTERM_STATE_GROUND) {
+            eazyterm_reset_utf8(term);
+        }
         eazyterm_execute_c0(term, b);
         return;
+    }
+
+    /* Handle second byte after ESC inside an OSC string */
+    if (term->fsm_state == EAZYTERM_STATE_OSC_ESCAPE) {
+        if (b == '\\') {
+            /* ESC \ (ST) terminates OSC */
+            eazyterm_dispatch_osc(term);
+            term->fsm_state = EAZYTERM_STATE_GROUND;
+            return;
+        }
+        /* Not ST: abort OSC and re-interpret byte in ESCAPE state */
+        term->fsm_state = EAZYTERM_STATE_ESCAPE;
     }
 
     /* 3. State machine */
     switch (term->fsm_state) {
         case EAZYTERM_STATE_GROUND: {
-            /* Streaming UTF-8 Decoder */
-            if (term->utf8_state == 0) {
-                if (b < 0x80) {
-                    eazyterm_print_char(term, (uint32_t)b);
-                } else if ((b & 0xE0) == 0xC0) {
-                    term->utf8_codepoint = (uint32_t)(b & 0x1F);
-                    term->utf8_state = 1;
-                } else if ((b & 0xF0) == 0xE0) {
-                    term->utf8_codepoint = (uint32_t)(b & 0x0F);
-                    term->utf8_state = 2;
-                } else if ((b & 0xF8) == 0xF0) {
-                    term->utf8_codepoint = (uint32_t)(b & 0x07);
-                    term->utf8_state = 3;
-                } else {
-                    /* Invalid lead byte, ignore */
-                    term->utf8_state = 0;
-                }
-            } else {
-                if ((b & 0xC0) == 0x80) {
-                    term->utf8_codepoint = (term->utf8_codepoint << 6) | (uint32_t)(b & 0x3F);
-                    term->utf8_state--;
-                    if (term->utf8_state == 0) {
-                        eazyterm_print_char(term, term->utf8_codepoint);
-                    }
-                } else {
-                    /* Malformed UTF-8, abort and re-evaluate byte */
-                    term->utf8_state = 0;
-                    if (b < 0x80) {
-                        eazyterm_print_char(term, (uint32_t)b);
-                    }
-                }
-            }
+            eazyterm_decode_utf8(term, b);
             break;
         }
 
@@ -1341,6 +1653,8 @@ static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
             term->prefix = 0;
             term->intermediate = 0;
             term->num_params = 0;
+            term->subparam_mask = 0;
+            term->param_overflow = false;
             term->has_param = false;
 
             if (b == '[') {
@@ -1396,16 +1710,24 @@ static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
             if (b >= '0' && b <= '9') {
                 term->params[0] = b - '0';
                 term->num_params = 1;
+                term->subparam_mask = 0;
+                term->param_overflow = false;
                 term->has_param = true;
                 term->fsm_state = EAZYTERM_STATE_CSI_PARAM;
             } else if (b == ';' || b == ':') {
                 term->params[0] = 0;
                 term->params[1] = 0;
                 term->num_params = 2;
+                term->subparam_mask = (b == ':') ? (uint16_t)(1u << 1) : 0;
+                term->param_overflow = false;
                 term->has_param = true;
                 term->fsm_state = EAZYTERM_STATE_CSI_PARAM;
             } else if (b >= 0x3C && b <= 0x3F) { /* '?', '>', '=', '<' */
-                term->prefix = (char)b;
+                if (term->prefix == 0) {
+                    term->prefix = (char)b;
+                } else {
+                    term->fsm_state = EAZYTERM_STATE_CSI_IGNORE;
+                }
             } else if (b >= 0x20 && b <= 0x2F) {
                 term->intermediate = (char)b;
                 term->fsm_state = EAZYTERM_STATE_CSI_INTERMEDIATE;
@@ -1420,16 +1742,32 @@ static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
 
         case EAZYTERM_STATE_CSI_PARAM: {
             if (b >= '0' && b <= '9') {
-                if (term->num_params == 0) {
-                    term->num_params = 1;
-                    term->params[0] = 0;
+                if (term->param_overflow) {
+                    /* Ignore digits of parameters beyond the 16-param limit */
+                } else {
+                    if (term->num_params == 0) {
+                        term->num_params = 1;
+                        term->params[0] = 0;
+                    }
+                    int cur = term->params[term->num_params - 1];
+                    int digit = b - '0';
+                    if (cur > (INT_MAX - digit) / 10) {
+                        term->params[term->num_params - 1] = INT_MAX;
+                    } else {
+                        term->params[term->num_params - 1] = cur * 10 + digit;
+                    }
+                    term->has_param = true;
                 }
-                term->params[term->num_params - 1] = term->params[term->num_params - 1] * 10 + (b - '0');
-                term->has_param = true;
             } else if (b == ';' || b == ':') {
                 if (term->num_params < 16) {
                     term->params[term->num_params] = 0;
+                    if (b == ':') {
+                        term->subparam_mask |= (uint16_t)(1u << term->num_params);
+                    }
                     term->num_params++;
+                    term->param_overflow = false;
+                } else {
+                    term->param_overflow = true;
                 }
             } else if (b >= 0x20 && b <= 0x2F) {
                 term->intermediate = (char)b;
@@ -1445,7 +1783,7 @@ static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
 
         case EAZYTERM_STATE_CSI_INTERMEDIATE: {
             if (b >= 0x20 && b <= 0x2F) {
-                term->intermediate = (char)b;
+                term->fsm_state = EAZYTERM_STATE_CSI_IGNORE;
             } else if (b >= 0x40 && b <= 0x7E) {
                 eazyterm_dispatch_csi(term, (char)b);
                 term->fsm_state = EAZYTERM_STATE_GROUND;
@@ -1463,15 +1801,8 @@ static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
         }
 
         case EAZYTERM_STATE_OSC_STRING: {
-            if (b == '\\' && term->osc_len > 0 && term->osc_buf[term->osc_len - 1] == 0x1B) {
-                /* ESC \ (ST) terminates OSC */
-                term->osc_len--; /* remove ESC */
-                eazyterm_dispatch_osc(term);
-                term->fsm_state = EAZYTERM_STATE_GROUND;
-            } else {
-                if (term->osc_len < sizeof(term->osc_buf) - 1) {
-                    term->osc_buf[term->osc_len++] = (char)b;
-                }
+            if (term->osc_len < sizeof(term->osc_buf) - 1) {
+                term->osc_buf[term->osc_len++] = (char)b;
             }
             break;
         }
@@ -1487,16 +1818,11 @@ static void eazyterm_feed_byte(eazyterm_t *term, uint8_t b) {
  * -------------------------------------------------------------------------- */
 
 size_t eazyterm_buffer_size_ex(int cols, int rows, int max_scrollback) {
-    if (cols <= 0 || rows <= 0) return 0;
-    if (max_scrollback < 0) max_scrollback = 0;
-
-    size_t cells_sz  = (size_t)cols * (size_t)rows * sizeof(eazyterm_cell_t);
-    size_t scroll_sz = (size_t)cols * (size_t)max_scrollback * sizeof(eazyterm_cell_t);
-    size_t dirty_sz  = (size_t)rows * sizeof(uint8_t);
-    size_t tabs_sz   = (size_t)cols * sizeof(uint8_t);
-
-    /* 64 bytes padding for alignment */
-    return (cells_sz * 2) + scroll_sz + dirty_sz + tabs_sz + 64;
+    size_t total = 0;
+    if (!eazyterm_calc_layout(cols, rows, max_scrollback, NULL, NULL, NULL, NULL, &total)) {
+        return 0;
+    }
+    return total;
 }
 
 size_t eazyterm_buffer_size(int cols, int rows) {
@@ -1538,16 +1864,18 @@ void eazyterm_reset(eazyterm_t *term) {
     term->cursor_shape = EAZYTERM_CURSOR_BLOCK_BLINK;
     term->bracketed_paste = false;
     term->mouse_mode = EAZYTERM_MOUSE_NONE;
+    term->mouse_mode_mask = 0;
     term->mouse_sgr = false;
 
     term->title[0] = '\0';
     term->title_len = 0;
 
-    term->utf8_codepoint = 0;
-    term->utf8_state = 0;
+    eazyterm_reset_utf8(term);
 
     term->fsm_state = EAZYTERM_STATE_GROUND;
     term->num_params = 0;
+    term->subparam_mask = 0;
+    term->param_overflow = false;
     term->has_param = false;
     term->prefix = 0;
     term->intermediate = 0;
@@ -1581,13 +1909,21 @@ void eazyterm_reset(eazyterm_t *term) {
     for (int r = 0; r < term->rows; ++r) {
         term->dirty[r] = 1;
     }
+    term->viewport_dirty = false;
 }
 
 bool eazyterm_init_ex(eazyterm_t *term, int cols, int rows, int max_scrollback, void *memory, size_t mem_size) {
     if (!term || cols <= 0 || rows <= 0 || !memory) return false;
     if (max_scrollback < 0) max_scrollback = 0;
 
-    size_t req_sz = eazyterm_buffer_size_ex(cols, rows, max_scrollback);
+    size_t cells_sz = 0;
+    size_t scroll_sz = 0;
+    size_t dirty_sz = 0;
+    size_t tabs_sz = 0;
+    size_t req_sz = 0;
+    if (!eazyterm_calc_layout(cols, rows, max_scrollback, &cells_sz, &scroll_sz, &dirty_sz, &tabs_sz, &req_sz)) {
+        return false;
+    }
     if (mem_size < req_sz) return false;
 
     term->cols = cols;
@@ -1596,16 +1932,13 @@ bool eazyterm_init_ex(eazyterm_t *term, int cols, int rows, int max_scrollback, 
     term->scrollback_count = 0;
     term->scrollback_head = 0;
     term->viewport_offset = 0;
+    term->buffer = NULL;
+    term->buffer_size = 0;
     term->allocated_internally = false;
     term->write_cb = NULL;
     term->write_user_data = NULL;
 
-    size_t cells_sz  = (size_t)cols * (size_t)rows * sizeof(eazyterm_cell_t);
-    size_t scroll_sz = (size_t)cols * (size_t)max_scrollback * sizeof(eazyterm_cell_t);
-    size_t dirty_sz  = (size_t)rows * sizeof(uint8_t);
-    size_t tabs_sz   = (size_t)cols * sizeof(uint8_t);
-
-    uint8_t *ptr = (uint8_t *)memory;
+    uint8_t *ptr = eazyterm_align_ptr(memory);
 
     term->primary_cells = (eazyterm_cell_t *)ptr;
     ptr += cells_sz;
@@ -1638,10 +1971,12 @@ eazyterm_t *eazyterm_create_ex(int cols, int rows, int max_scrollback) {
     if (cols <= 0 || rows <= 0) return NULL;
     if (max_scrollback < 0) max_scrollback = 0;
 
+    size_t buf_sz = eazyterm_buffer_size_ex(cols, rows, max_scrollback);
+    if (buf_sz == 0) return NULL;
+
     eazyterm_t *term = (eazyterm_t *)EAZYTERM_MALLOC(sizeof(eazyterm_t));
     if (!term) return NULL;
 
-    size_t buf_sz = eazyterm_buffer_size_ex(cols, rows, max_scrollback);
     void *buf = EAZYTERM_MALLOC(buf_sz);
     if (!buf) {
         EAZYTERM_FREE(term);
@@ -1680,25 +2015,29 @@ bool eazyterm_resize(eazyterm_t *term, int new_cols, int new_rows) {
     if (!term->allocated_internally) return false;
 
     int max_scrollback = term->max_scrollback;
-    size_t new_buf_sz = eazyterm_buffer_size_ex(new_cols, new_rows, max_scrollback);
+    size_t new_cells_sz = 0;
+    size_t new_scroll_sz = 0;
+    size_t new_dirty_sz = 0;
+    size_t new_tabs_sz = 0;
+    size_t new_buf_sz = 0;
+    if (!eazyterm_calc_layout(new_cols, new_rows, max_scrollback,
+                              &new_cells_sz, &new_scroll_sz, &new_dirty_sz, &new_tabs_sz, &new_buf_sz)) {
+        return false;
+    }
+
     uint8_t *new_buf = (uint8_t *)EAZYTERM_MALLOC(new_buf_sz);
     if (!new_buf) return false;
 
-    size_t new_cells_sz  = (size_t)new_cols * (size_t)new_rows * sizeof(eazyterm_cell_t);
-    size_t new_scroll_sz = (size_t)new_cols * (size_t)max_scrollback * sizeof(eazyterm_cell_t);
-    size_t new_dirty_sz  = (size_t)new_rows * sizeof(uint8_t);
-    size_t new_tabs_sz   = (size_t)new_cols * sizeof(uint8_t);
-
-    uint8_t *ptr = new_buf;
+    uint8_t *ptr = eazyterm_align_ptr(new_buf);
     eazyterm_cell_t *new_primary = (eazyterm_cell_t *)ptr; ptr += new_cells_sz;
     eazyterm_cell_t *new_alt     = (eazyterm_cell_t *)ptr; ptr += new_cells_sz;
     eazyterm_cell_t *new_scroll  = (max_scrollback > 0) ? (eazyterm_cell_t *)ptr : NULL;
     if (max_scrollback > 0) ptr += new_scroll_sz;
-    uint8_t *new_dirty          = ptr;                   ptr += new_dirty_sz;
-    uint8_t *new_tabs           = ptr;                   ptr += new_tabs_sz;
+    uint8_t *new_dirty           = ptr;                    ptr += new_dirty_sz;
+    uint8_t *new_tabs            = ptr;                    ptr += new_tabs_sz;
 
-    /* Fill new buffers with blank cells */
-    eazyterm_cell_t blank = eazyterm_make_blank_cell(term);
+    /* Fill new buffers with default-colored blank cells */
+    eazyterm_cell_t blank = eazyterm_make_default_blank_cell();
     size_t total_cells = (size_t)new_cols * (size_t)new_rows;
     for (size_t i = 0; i < total_cells; ++i) {
         new_primary[i] = blank;
@@ -1708,9 +2047,16 @@ bool eazyterm_resize(eazyterm_t *term, int new_cols, int new_rows) {
     /* Copy overlapping region of screen cells */
     int min_cols = (term->cols < new_cols) ? term->cols : new_cols;
     int min_rows = (term->rows < new_rows) ? term->rows : new_rows;
+    size_t copy_sz = (size_t)min_cols * sizeof(eazyterm_cell_t);
     for (int y = 0; y < min_rows; ++y) {
-        EAZYTERM_MEMCPY(&new_primary[y * new_cols], &term->primary_cells[y * term->cols], (size_t)min_cols * sizeof(eazyterm_cell_t));
-        EAZYTERM_MEMCPY(&new_alt[y * new_cols],     &term->alt_cells[y * term->cols],     (size_t)min_cols * sizeof(eazyterm_cell_t));
+        eazyterm_cell_t *dst_pri = &new_primary[(size_t)y * (size_t)new_cols];
+        eazyterm_cell_t *dst_alt = &new_alt[(size_t)y * (size_t)new_cols];
+        EAZYTERM_MEMCPY(dst_pri, &term->primary_cells[(size_t)y * (size_t)term->cols], copy_sz);
+        EAZYTERM_MEMCPY(dst_alt, &term->alt_cells[(size_t)y * (size_t)term->cols],     copy_sz);
+        if (new_cols < term->cols && min_cols > 0) {
+            if (dst_pri[min_cols - 1].attrs & EAZYTERM_ATTR_WIDE) dst_pri[min_cols - 1] = blank;
+            if (dst_alt[min_cols - 1].attrs & EAZYTERM_ATTR_WIDE) dst_alt[min_cols - 1] = blank;
+        }
     }
 
     /* Copy existing scrollback lines (linearized in chronological order) */
@@ -1725,10 +2071,13 @@ bool eazyterm_resize(eazyterm_t *term, int new_cols, int new_rows) {
         int count = term->scrollback_count;
         if (count > max_scrollback) count = max_scrollback;
         for (int i = 0; i < count; ++i) {
-            int old_slot = (term->scrollback_head - term->scrollback_count + term->max_scrollback + i) % term->max_scrollback;
+            int old_slot = eazyterm_scrollback_slot(term, i);
             const eazyterm_cell_t *old_line = &term->scrollback_cells[(size_t)old_slot * (size_t)term->cols];
             eazyterm_cell_t *dst_line = &new_scroll[(size_t)i * (size_t)new_cols];
-            EAZYTERM_MEMCPY(dst_line, old_line, (size_t)min_cols * sizeof(eazyterm_cell_t));
+            EAZYTERM_MEMCPY(dst_line, old_line, copy_sz);
+            if (new_cols < term->cols && min_cols > 0) {
+                if (dst_line[min_cols - 1].attrs & EAZYTERM_ATTR_WIDE) dst_line[min_cols - 1] = blank;
+            }
         }
         new_scrollback_count = count;
         new_scrollback_head = count % max_scrollback;
@@ -1747,6 +2096,14 @@ bool eazyterm_resize(eazyterm_t *term, int new_cols, int new_rows) {
     /* Free old buffer */
     EAZYTERM_FREE(term->buffer);
 
+    /* Handle deferred wrap when horizontal width changes */
+    if (term->wrap_pending && new_cols > term->cols && term->cursor_x == term->cols - 1) {
+        term->cursor_x++;
+        term->wrap_pending = false;
+    } else if (new_cols != term->cols) {
+        term->wrap_pending = false;
+    }
+
     /* Update term */
     term->buffer = new_buf;
     term->buffer_size = new_buf_sz;
@@ -1762,6 +2119,7 @@ bool eazyterm_resize(eazyterm_t *term, int new_cols, int new_rows) {
         term->viewport_offset = new_scrollback_count;
     }
     term->dirty = new_dirty;
+    term->viewport_dirty = true;
     term->tab_stops = new_tabs;
 
     term->top_margin = 0;
@@ -1803,7 +2161,7 @@ const eazyterm_cell_t *eazyterm_cell(const eazyterm_t *term, int col, int row) {
     if (term->viewport_offset > 0 && !term->is_alt && term->scrollback_count > 0) {
         int logical = (term->scrollback_count - term->viewport_offset) + row;
         if (logical < term->scrollback_count) {
-            int slot = (term->scrollback_head - term->scrollback_count + term->max_scrollback + logical) % term->max_scrollback;
+            int slot = eazyterm_scrollback_slot(term, logical);
             return &term->scrollback_cells[(size_t)slot * (size_t)term->cols + (size_t)col];
         } else {
             int live_row = logical - term->scrollback_count;
@@ -1827,7 +2185,7 @@ const eazyterm_cell_t *eazyterm_scrollback_cell(const eazyterm_t *term, int col,
         !term->scrollback_cells || term->max_scrollback <= 0) {
         return NULL;
     }
-    int slot = (term->scrollback_head - term->scrollback_count + term->max_scrollback + scrollback_row) % term->max_scrollback;
+    int slot = eazyterm_scrollback_slot(term, scrollback_row);
     return &term->scrollback_cells[(size_t)slot * (size_t)term->cols + (size_t)col];
 }
 
@@ -1866,6 +2224,7 @@ void eazyterm_scrollback_clear(eazyterm_t *term) {
     if (!term) return;
     term->scrollback_count = 0;
     term->scrollback_head = 0;
+    term->viewport_dirty = false;
     if (term->viewport_offset > 0) {
         term->viewport_offset = 0;
         for (int r = 0; r < term->rows; ++r) {
@@ -1889,6 +2248,7 @@ void eazyterm_set_viewport_offset(eazyterm_t *term, int offset) {
 
     if (term->viewport_offset != offset) {
         term->viewport_offset = offset;
+        term->viewport_dirty = (offset > 0);
         for (int r = 0; r < term->rows; ++r) {
             term->dirty[r] = 1;
         }
@@ -1897,7 +2257,7 @@ void eazyterm_set_viewport_offset(eazyterm_t *term, int offset) {
 
 void eazyterm_scroll_viewport(eazyterm_t *term, int delta) {
     if (!term) return;
-    eazyterm_set_viewport_offset(term, term->viewport_offset + delta);
+    eazyterm_set_viewport_offset(term, eazyterm_sat_add(term->viewport_offset, delta));
 }
 
 bool eazyterm_row_is_dirty(const eazyterm_t *term, int row) {
@@ -1909,8 +2269,9 @@ bool eazyterm_row_is_dirty(const eazyterm_t *term, int row) {
             if (live_row >= 0 && live_row < term->rows) {
                 return term->dirty[live_row] != 0;
             }
+            return false;
         }
-        return term->dirty[row] != 0;
+        return term->viewport_dirty;
     }
     return term->dirty[row] != 0;
 }
@@ -1918,6 +2279,7 @@ bool eazyterm_row_is_dirty(const eazyterm_t *term, int row) {
 void eazyterm_clear_dirty(eazyterm_t *term) {
     if (!term) return;
     EAZYTERM_MEMSET(term->dirty, 0, (size_t)term->rows * sizeof(uint8_t));
+    term->viewport_dirty = false;
 }
 
 const char *eazyterm_title(const eazyterm_t *term) {
@@ -1941,17 +2303,53 @@ bool eazyterm_mouse_sgr(const eazyterm_t *term) {
 }
 
 int eazyterm_format_mouse(const eazyterm_t *term, int button, int col, int row, bool pressed, char *out_buf, size_t out_sz) {
-    if (!term || !out_buf || out_sz < 16) return 0;
+    if (!term || !out_buf || out_sz == 0) return 0;
     if (term->mouse_mode == EAZYTERM_MOUSE_NONE) return 0;
 
+    if (button < 0) button = 0;
+    if (col < 0) col = 0;
+    if (row < 0) row = 0;
+
+    if (term->mouse_mode == EAZYTERM_MOUSE_X10) {
+        /* X10 (mode 9) reports button press only, without modifiers or SGR encoding */
+        if (!pressed || out_sz < 7) return 0;
+        int cb_code = button & 3;
+        int cx = (col < 223) ? col + 1 + 32 : 255;
+        int cy = (row < 223) ? row + 1 + 32 : 255;
+        int n = snprintf(out_buf, out_sz, "\033[M%c%c%c", (char)(cb_code + 32), (char)cx, (char)cy);
+        if (n < 0 || (size_t)n >= out_sz) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        return n;
+    }
+
     if (term->mouse_sgr) {
-        return snprintf(out_buf, out_sz, "\033[<%d;%d;%d%c",
-                        button, col + 1, row + 1, pressed ? 'M' : 'm');
+        int col1 = (col < INT_MAX) ? col + 1 : INT_MAX;
+        int row1 = (row < INT_MAX) ? row + 1 : INT_MAX;
+        int n = snprintf(out_buf, out_sz, "\033[<%d;%d;%d%c",
+                         button, col1, row1, pressed ? 'M' : 'm');
+        if (n < 0 || (size_t)n >= out_sz) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        return n;
     } else {
-        int cb = button + 32;
-        int cx = (col + 1 <= 223) ? col + 1 + 32 : 255;
-        int cy = (row + 1 <= 223) ? row + 1 + 32 : 255;
-        return snprintf(out_buf, out_sz, "\033[M%c%c%c", (char)cb, (char)cx, (char)cy);
+        if (out_sz < 7) return 0;
+        int cb_code = button;
+        if (!pressed && (button & 0x40) == 0) {
+            /* Legacy X10/normal release encodes button bits as 3 while preserving modifiers */
+            cb_code = (button & ~3) | 3;
+        }
+        if (cb_code > 223) cb_code = 223;
+        int cx = (col < 223) ? col + 1 + 32 : 255;
+        int cy = (row < 223) ? row + 1 + 32 : 255;
+        int n = snprintf(out_buf, out_sz, "\033[M%c%c%c", (char)(cb_code + 32), (char)cx, (char)cy);
+        if (n < 0 || (size_t)n >= out_sz) {
+            out_buf[0] = '\0';
+            return 0;
+        }
+        return n;
     }
 }
 
